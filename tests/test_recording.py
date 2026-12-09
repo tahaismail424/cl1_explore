@@ -91,3 +91,43 @@ def test_verify_reports_missing_and_wrong_size_files(example, capsys):
     assert "MISSING" in output
     assert "WRONG SIZE" in output
     assert "2 files checked, 2 problems" in output
+
+
+@pytest.mark.parametrize(
+    ("recording_id", "current_ua", "phase_order", "expected"),
+    [
+        ("e1", 2.5, "negative-first", 0),
+        ("e1", 0.5, "negative-first", 1),
+        ("e1", 2.5, "Positive-first", 2),
+        ("e1", 0.5, "positive-first", 3),
+        ("hv1", 3, None, 0),
+        ("hv1", 4, None, 1),
+        ("hv1", 5, None, 2),
+        ("hv1", 6, None, 3),
+        ("hv2", 7, None, 0),
+        ("hv2", 8, None, 1),
+        ("hv2", 9, None, 2),
+        ("cf", 8, None, 0),
+        ("cf", 3, None, 1),
+        ("cf", 2.5, None, 2),
+    ],
+)
+def test_find_config(recording_id, current_ua, phase_order, expected):
+    recording = cle.CL1Recording(recording_id)
+    assert recording.find_config(current_ua, phase_order) == expected
+
+
+@pytest.mark.parametrize(
+    ("recording_id", "current_ua", "phase_order", "message"),
+    [
+        ("e1", 2.5, None, "Multiple configurations"),
+        ("e1", 2.5, "positive", "phase_order must be"),
+        ("hv1", 3, "negative-first", "No configuration"),
+        ("hv2", 10, None, "No configuration"),
+        ("cf", 59, None, "No configuration"),
+        ("cf", 200, None, "No configuration"),
+    ],
+)
+def test_find_config_rejects_invalid_queries(recording_id, current_ua, phase_order, message):
+    with pytest.raises(ValueError, match=message):
+        cle.CL1Recording(recording_id).find_config(current_ua, phase_order)

@@ -1,6 +1,7 @@
 """Read one block from the CL1 stimulation export."""
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +42,34 @@ class CL1Recording:
     def list_arms(self) -> dict[str, int]:
         """Return arm keys and their stored repeat counts."""
         return {key: arm["n"] for key, arm in self.recording()["arms"].items()}
+
+    def find_config(self, current_ua: float, phase_order: str | None = None) -> int:
+        """Find a recording-local configuration by current and optional phase order.
+
+        An omitted phase order matches any setting at that current. An explicit
+        phase order only matches settings that document it.
+        """
+        if phase_order is not None:
+            phase_order = phase_order.strip().lower()
+            if phase_order not in {"negative-first", "positive-first"}:
+                raise ValueError("phase_order must be 'negative-first' or 'positive-first'")
+
+        matches = []
+        for cfg, label in enumerate(self.recording()["cfg"]):
+            current = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:u|µ|μ)a\b", label, re.IGNORECASE)
+            if current is None or float(current.group(1)) != current_ua:
+                continue
+            if phase_order is None or label.strip().lower().startswith(phase_order + " "):
+                matches.append(cfg)
+
+        query = f"{current_ua} µA in {self.recording_id}"
+        if phase_order is not None:
+            query += f" ({phase_order})"
+        if not matches:
+            raise ValueError(f"No configuration matches {query}")
+        if len(matches) > 1:
+            raise ValueError(f"Multiple configurations match {query}. Specify phase_order.")
+        return matches[0]
 
     def load_arm(
         self,
