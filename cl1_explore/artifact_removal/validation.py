@@ -7,6 +7,7 @@ from numbers import Integral
 import numpy as np
 import pandas as pd
 
+from ..filters import SPIKE_BAND_HZ, SpikeBandpass
 from ..io.recording import (
     EVENT_SEPARATION_MS,
     N_ELECTRODES,
@@ -53,7 +54,8 @@ def _median_waveform(snippets, minimum, amplitude_uv):
 
 
 class _Validation:
-    def __init__(self, remover, multiplier, minimum, polarity, amplitude_uv, electrodes, template_multiplier=4.0):
+    def __init__(self, remover, multiplier, minimum, polarity, amplitude_uv, electrodes,
+                 template_multiplier=4.0, bandpass_hz=SPIKE_BAND_HZ):
         if not np.isfinite(multiplier) or multiplier <= 0:
             raise ValueError("multiplier must be finite and positive")
         if isinstance(minimum, bool) or not isinstance(minimum, Integral) or minimum < 1:
@@ -75,6 +77,7 @@ class _Validation:
         entry = self.recording.recording()
         self.pre = entry["pre"]
         self.fs = entry["fs"]
+        self.bandpass = SpikeBandpass(self.fs, bandpass_hz) if bandpass_hz is not None else None
         self.times = self.recording.time_ms()
         self.radius = max(1, round(WAVEFORM_HALF_WIDTH_MS * self.fs / 1000))
         self.min_gap = int(EVENT_SEPARATION_MS * self.fs / 1000)
@@ -82,7 +85,9 @@ class _Validation:
             raise ValueError("Synthetic validation requires sham trials with a pre-pulse baseline")
 
         sham = self.recording._cached_or_read_arm("sham")[:, :, self.electrodes].astype(np.float32)
-        offsets, self.noise = _baseline_statistics(sham[:, :self.pre].copy())
+        offsets = _offsets(sham, self.pre)
+        self.noise = (self.recording._spike_band_noise(self.bandpass, self.electrodes)
+                      if self.bandpass is not None else _baseline_statistics(sham[:, :self.pre].copy())[1])
         snippets = self.snippets(sham, offsets, None)
         self.sham_waveforms = [
             _median_waveform(list(chain.from_iterable(trials)), minimum, amplitude_uv)
@@ -95,6 +100,9 @@ class _Validation:
         self.eraasr_usable = remover._eraasr_usable_channels() if remover.mode == "eraasr" else None
 
     def detect(self, traces, offsets, window, noise=None, *, for_template=False):
+        if self.bandpass is not None:
+            traces = self.bandpass.apply(traces, axis=1)
+            offsets = np.zeros_like(offsets)
         peaks = _threshold_event_times(
             traces, offsets, self.noise if noise is None else noise, self.times, self.min_gap,
             multiplier=self.template_multiplier if for_template else self.multiplier,
@@ -110,6 +118,8 @@ class _Validation:
         for trial, channel in np.ndindex(detected.shape):
             for peak in np.searchsorted(self.times, detected[trial, channel]):
                 if self.radius <= peak < len(self.times) - self.radius:
+                    # Inject the original waveform at a peak selected in the
+                    # detection band, then apply the bandpass after correction.
                     portion = traces[trial, peak - self.radius:peak + self.radius + 1, channel]
                     if np.isfinite(portion).all():
                         result[channel][trial].append(portion - offsets[trial, channel])
@@ -202,7 +212,7 @@ class _Validation:
         control_peaks = self.detect(control, offsets, (actual_times[0] - tolerance, actual_times[-1] + tolerance))
         grid_shape = (*sources.shape, len(samples))
         control_crossings = np.zeros(grid_shape, dtype=bool)
-        has_template = pd.notna(sources)
+        has_template = pd.notna(sources) & (self.noise > 0)
         detections = np.full(grid_shape, np.nan)
         attempted = np.zeros(grid_shape, dtype=bool)
         for index, (sample, when) in enumerate(zip(samples, actual_times)):
@@ -258,9 +268,10 @@ class _Validation:
         return rows
 
 
-def synthetic_waveform(remover, stim_electrode, cfg, electrode, multiplier, minimum, polarity, held_out, amplitude_uv):
+def synthetic_waveform(remover, stim_electrode, cfg, electrode, multiplier, minimum, polarity,
+                       held_out, amplitude_uv, bandpass_hz):
     validation = _Validation(remover, multiplier, minimum, polarity, amplitude_uv, [electrode],
-                             template_multiplier=multiplier)
+                             template_multiplier=multiplier, bandpass_hz=bandpass_hz)
     key = f"{stim_electrode}_{cfg}"
     repeats = validation.recording.list_arms()[key]
     if held_out is not None:
@@ -277,7 +288,7 @@ def synthetic_waveform(remover, stim_electrode, cfg, electrode, multiplier, mini
 
 
 def cross_validate(remover, multiplier, subset, stim_electrodes, listening_electrodes, positions_ms,
-                   tolerance, minimum, polarity, amplitude_uv, inject_at_control_crossings):
+                   tolerance, minimum, polarity, amplitude_uv, inject_at_control_crossings, bandpass_hz):
     positions = np.asarray(sorted(set(positions_ms)), dtype=float)
     if not positions.size or not np.isfinite(positions).all() or (positions < 1).any() or (positions > 5).any():
         raise ValueError("positions_ms must contain finite latencies from 1 to 5 ms")
@@ -293,7 +304,8 @@ def cross_validate(remover, multiplier, subset, stim_electrodes, listening_elect
     if not jobs:
         raise ValueError("No eligible stimulated arms to validate")
     electrodes = list(range(N_ELECTRODES)) if listening_electrodes is None else list(listening_electrodes)
-    validation = _Validation(remover, multiplier, minimum, polarity, amplitude_uv, electrodes)
+    validation = _Validation(remover, multiplier, minimum, polarity, amplitude_uv, electrodes,
+                             bandpass_hz=bandpass_hz)
     samples = validation.pre + np.rint(positions * validation.fs / 1000).astype(int)
     if np.unique(samples).size != samples.size or samples[-1] + validation.radius >= len(validation.times):
         raise ValueError("Injection positions must map to distinct samples with room for the full waveform")
@@ -309,8 +321,9 @@ def cross_validate(remover, multiplier, subset, stim_electrodes, listening_elect
 def _store_summary(validation, rows, positions, tolerance, inject_at_control_crossings):
     remover = validation.remover
     recording = remover.recording
+    band = validation.bandpass.bandpass_hz if validation.bandpass is not None else None
     if recording.summary is None:
-        recording.calc_summary()
+        recording.calc_summary(bandpass_hz=band)
     summary = recording.summary
     label = remover.mode
     if remover.mode == "eraasr" and not remover.eraasr_trial_rank:
@@ -327,6 +340,11 @@ def _store_summary(validation, rows, positions, tolerance, inject_at_control_cro
         settings["inject_at_control_crossings"] = True
     if remover.mode == "eraasr":
         settings.update(remover._parameters())
+    if band is not None:
+        low, high = band
+        prefix = f"cv_{label}_bp{low:g}-{high:g}Hz_{validation.multiplier}x"
+        settings["bandpass_hz"] = band
+        settings["template_detection_bandpass_hz"] = band
     configuration = dict(summary.attrs.get("artifact_cross_validation", {}))
     if prefix in configuration and configuration[prefix] != settings:
         summary = summary.drop(columns=[column for column in summary if column.startswith(prefix + "_")])

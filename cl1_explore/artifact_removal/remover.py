@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ..filters import SPIKE_BAND_HZ
+
 from .eraasr import clean_arm as clean_eraasr_arm
 
 if TYPE_CHECKING:
@@ -34,7 +36,7 @@ class ArtifactRemover:
         self, recording: "CL1Recording", *, mode: str = "median", n_jobs: int = 1,
         artifact_window_ms: float = 10.0, poly_order: int = 3,
         eraasr_channel_rank: int = 4, eraasr_trial_rank: int = 2,
-        eraasr_window_ms: tuple[float, float] = (0.0, 10.0),
+        eraasr_window_ms: tuple[float, float] = (0.0, 60.0),
         eraasr_channel_exclusions: dict[int, tuple[int, ...]] | None = None,
     ):
         if isinstance(n_jobs, bool) or not isinstance(n_jobs, Integral) or n_jobs < 1:
@@ -70,7 +72,7 @@ class ArtifactRemover:
         self.eraasr_channel_exclusions = {int(key): tuple(sorted(set(values))) for key, values in exclusions.items()}
 
     def apply(self, subset=None, *, overwrite: bool = False) -> "CL1Recording":
-        """Correct all eligible arms, or the requested cfg numbers. Sham is skipped."""
+        """Correct eligible stimulated arms and reuse saved arms with matching settings."""
         arms, weak, currents, jobs = self._correction_jobs(subset)
         parameters = self._parameters()
         reset = self.recording.artifact_parameters.get(self.mode, parameters) != parameters
@@ -79,14 +81,17 @@ class ArtifactRemover:
             (electrode, {cfg: key for cfg, key in group.items() if overwrite or key not in cached})
             for electrode, group in jobs.items()
         ]
-        usable = self._eraasr_usable_channels() if self.mode == "eraasr" and any(group for _, group in pending) else None
+        pending = [(electrode, group) for electrode, group in pending if group]
+        if not pending:
+            return self.recording
+        usable = self._eraasr_usable_channels() if self.mode == "eraasr" else None
         with ThreadPoolExecutor(max_workers=self.n_jobs) as executor:
             def correct(job):
                 electrode, group = job
                 return self._correct_electrode(electrode, group, arms, weak, currents, usable)
 
             corrected = {}
-            for result in executor.map(correct, (job for job in pending if job[1])):
+            for result in executor.map(correct, pending):
                 corrected.update(result)
         if corrected:
             self.recording._store_corrected_arms(self.mode, corrected, parameters, reset=reset)
@@ -151,13 +156,14 @@ class ArtifactRemover:
         self, stim_electrode: int, cfg: int, listening_electrode: int, *,
         multiplier: float = 4.0, min_waveforms: int = 5, polarity: str = "below",
         held_out_trial: int | None = None, amplitude_uv: float | None = None,
+        bandpass_hz: tuple[float, float] | None = SPIKE_BAND_HZ,
     ) -> np.ndarray | None:
         """Return a peak-aligned synthetic waveform in µV, or None if sources are insufficient."""
         from .validation import synthetic_waveform
 
         return synthetic_waveform(
             self, stim_electrode, cfg, listening_electrode, multiplier, min_waveforms,
-            polarity, held_out_trial, amplitude_uv,
+            polarity, held_out_trial, amplitude_uv, bandpass_hz,
         )
 
     def cross_validate(
@@ -165,19 +171,21 @@ class ArtifactRemover:
         listening_electrodes=None, positions_ms=(1, 2, 3, 4, 5), tolerance_ms: float = 0.2,
         min_waveforms: int = 5, polarity: str = "below", amplitude_uv: float | None = None,
         inject_at_control_crossings: bool = False,
+        bandpass_hz: tuple[float, float] | None = SPIKE_BAND_HZ,
     ) -> tuple[str, "pd.DataFrame"]:
         """Benchmark synthetic recovery and add per-trial results to recording.summary.
 
         Set `inject_at_control_crossings=True` to inject at all latencies with
         a template, including those with a crossing in the uninjected trace.
         Control crossings are recorded in both modes. Return the column prefix
-        and the result rows for this run.
+        and the result rows for this run. With `bandpass_hz`, filter both
+        corrected traces and sham noise calibration before detection.
         """
         from .validation import cross_validate
 
         return cross_validate(
             self, multiplier, subset, stim_electrodes, listening_electrodes, positions_ms,
-            tolerance_ms, min_waveforms, polarity, amplitude_uv, inject_at_control_crossings,
+            tolerance_ms, min_waveforms, polarity, amplitude_uv, inject_at_control_crossings, bandpass_hz,
         )
 
     @staticmethod

@@ -103,28 +103,33 @@ def test_rail_mask_and_rank_deficiency_remain_explicit():
 def test_eraasr_recording_interfaces(tmp_path, monkeypatch):
     from matplotlib import pyplot as plt
 
-    raw = np.zeros((4, 540, 64), dtype="<i2")
+    raw = np.zeros((4, 1700, 64), dtype="<i2")
     raw[:, :125:2, :3] = 2
     raw[:, 1:125:2, :3] = -2
     raw[:, 124, :3] = 0
     sham = raw.copy()
     sham[:, 430, 0] = -100
     raw[:, 130:135, :3] += np.array([-400, -300, -200, -100, -40])[None, :, None] * [2, 1, 3]
+    raw[:, 650:655, :3] += np.array([40, 100, 200, 300, 400])[None, :, None] * [2, 1, 3]
     raw[0, 270, 0] -= 130
     raw.tofile(tmp_path / "stim.bin")
     sham.tofile(tmp_path / "sham.bin")
     entry = {
-        "id": "e1", "T": 540, "pre": 125, "fs": 25000,
+        "id": "e1", "T": raw.shape[1], "pre": 125, "fs": 25000,
         "arms": {"51_0": {"file": "stim.bin", "n": 4}, "sham": {"file": "sham.bin", "n": 4}},
     }
     (tmp_path / "index.json").write_text(json.dumps({"recordings": [entry]}))
     rec = cle.CL1Recording("e1", tmp_path)
+    cle.ArtifactRemover(rec, mode="eraasr", eraasr_window_ms=(0, 10)).apply()
+    short = rec.load_arm(51, microvolts=False, artifact_removal="eraasr")
+    np.testing.assert_array_equal(short[:, 375:], raw[:, 375:])
     remover = cle.ArtifactRemover(rec, mode="eraasr")
     remover.apply()
     assert set(rec.corrected_arms["eraasr"]) == {"51_0"}
     cleaned = rec.load_arm(51, microvolts=False, artifact_removal="eraasr")
     np.testing.assert_array_equal(cleaned[:, :125], raw[:, :125])
-    np.testing.assert_array_equal(cleaned[:, 375:], raw[:, 375:])
+    np.testing.assert_array_equal(cleaned[:, 1625:], raw[:, 1625:])
+    assert np.max(abs(cleaned[:, 650:655, :3])) < 10
     np.testing.assert_array_equal(rec.load_arm(sham=True, microvolts=False, artifact_removal="eraasr"), sham)
     assert np.max(abs(cleaned[:, 130:135, :3])) < 10
     ax = rec.plot_trials(0, stim_electrode=51, artifact_removal="eraasr")
@@ -135,17 +140,18 @@ def test_eraasr_recording_interfaces(tmp_path, monkeypatch):
 
     monkeypatch.setattr("cl1_explore.sorting.sorter.MIN_SNIPPETS", 1)
     monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", lambda waveforms, frames, *a, **k: dict.fromkeys(frames, 1))
-    sorted_rows = cle.Sorter(rec, artifact_removal="eraasr", subset=[0]).sort()[0][0]
+    sorted_rows = cle.Sorter(rec, artifact_removal="eraasr", subset=[0], bandpass_hz=None).sort()[0][0]
     assert sorted_rows["sample"].tolist() == [270]
     for trial_rank in (2, 0):
         model = cle.ArtifactRemover(rec, mode="eraasr", eraasr_trial_rank=trial_rank)
-        prefix, rows = model.cross_validate(subset=[0], listening_electrodes=[0], min_waveforms=3, amplitude_uv=30)
+        prefix, rows = model.cross_validate(subset=[0], listening_electrodes=[0], min_waveforms=3, amplitude_uv=30, bandpass_hz=None)
         assert len(rows) == 4 and rows["synthetic_detection_rate"].eq(1).all()
         assert rec.summary.attrs["artifact_cross_validation"][prefix]["eraasr_trial_rank"] == trial_rank
-        model.cross_validate(subset=[0], listening_electrodes=[0], min_waveforms=3, amplitude_uv=30)
+        model.cross_validate(subset=[0], listening_electrodes=[0], min_waveforms=3, amplitude_uv=30, bandpass_hz=None)
         assert rec.summary[f"{prefix}_synthetic_detection_rate"].notna().sum() == 4
     assert {"cv_eraasr_4.0x", "cv_eraasr_channel_only_4.0x"} <= rec.summary.attrs["artifact_cross_validation"].keys()
 
     restored = cle.CL1Recording.load(rec.save(tmp_path / "eraasr.snapshot"))
     np.testing.assert_array_equal(restored.load_arm(51, microvolts=False, artifact_removal="eraasr"), cleaned)
     assert restored.artifact_parameters["eraasr"]["eraasr_channel_rank"] == 4
+    assert restored.artifact_parameters["eraasr"]["eraasr_window_ms"] == (0.0, 60.0)

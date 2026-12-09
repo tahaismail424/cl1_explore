@@ -246,7 +246,7 @@ def test_calc_summary_pools_noise_and_records_threshold_peak_times(example):
     (original.data_root / "index.json").write_text(json.dumps(index), encoding="utf-8")
     recording = cle.CL1Recording("e1", original.data_root)
 
-    recording.calc_summary()
+    recording.calc_summary(bandpass_hz=None)
     summary = recording.summary.set_index(["sham", "trial", "electrode"])
     for electrode, spread in [(0, 2), (1, 4), (2, 0)]:
         np.testing.assert_allclose(
@@ -352,12 +352,12 @@ def test_plot_spikes_aligns_waveforms_and_stores_each_detection_setting(example)
     default, early, below, above, sham, repeated, aggregate, cached = axes.ravel()
     pulse = dict(trial=0, listening_electrode=0, stim_electrode=51, cfg=2)
     try:
-        assert recording.plot_spikes(**pulse, ax=default) is default
-        recording.plot_spikes(**pulse, event_window_ms=(1, 5), ax=early)
-        recording.plot_spikes(**pulse, threshold_multiplier=3.25, polarity="below", ax=below)
-        recording.plot_spikes(**pulse, polarity="above", ax=above)
-        recording.plot_spikes(trial=0, listening_electrode=0, sham=True, ax=sham)
-        recording.plot_spikes(**pulse, threshold_multiplier=3.25, polarity="below", ax=repeated)
+        assert recording.plot_spikes(bandpass_hz=None, **pulse, ax=default) is default
+        recording.plot_spikes(bandpass_hz=None, **pulse, event_window_ms=(1, 5), ax=early)
+        recording.plot_spikes(bandpass_hz=None, **pulse, threshold_multiplier=3.25, polarity="below", ax=below)
+        recording.plot_spikes(bandpass_hz=None, **pulse, polarity="above", ax=above)
+        recording.plot_spikes(bandpass_hz=None, trial=0, listening_electrode=0, sham=True, ax=sham)
+        recording.plot_spikes(bandpass_hz=None, **pulse, threshold_multiplier=3.25, polarity="below", ax=repeated)
 
         assert len(default.lines) == 3
         assert len(early.lines) == len(below.lines) == len(above.lines) == len(repeated.lines) == 2
@@ -378,8 +378,8 @@ def test_plot_spikes_aligns_waveforms_and_stores_each_detection_setting(example)
         assert len(summary.columns) == 14
 
         pooled = {**pulse, "trial": None, "threshold_multiplier": 3.25, "polarity": "below"}
-        assert recording.plot_spikes(**pooled, ax=aggregate) is aggregate
-        recording.plot_spikes(**pooled, ax=cached)
+        assert recording.plot_spikes(bandpass_hz=None, **pooled, ax=aggregate) is aggregate
+        recording.plot_spikes(bandpass_hz=None, **pooled, ax=cached)
         segments = aggregate.collections[0].get_segments()
         assert len(segments) == len(cached.collections[0].get_segments()) == 3
         peak_voltages = [segment[segment[:, 0] == 0, 1].item() for segment in segments]

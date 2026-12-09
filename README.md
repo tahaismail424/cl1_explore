@@ -85,12 +85,14 @@ rec.plot_sorted_spikes(34, cfg=0, artifact_removal="median")
 events = rec.corrected_sorting_results["median"][0][34]
 ```
 
+Spike detection defaults to 300–6,000 Hz in `Sorter`, `ArtifactRemover.cross_validate()`, `ArtifactRemover.synthetic_waveform()`, `calc_summary()`, and `plot_spikes()`. Pass `bandpass_hz=(low, high)` to change the band or `bandpass_hz=None` for broadband analysis. The filter runs on trial traces after correction and before peak detection, with the threshold calibrated on band-passed sham baseline voltage when sham is available. It treats each finite run separately and preserves blanked samples. Corrected arms are saved as broadband voltage and can be reused with either detector. Part 1 uses the same detector to select sham and fallback template peaks. It extracts the templates in original voltage units for injection before correction. The notebook keeps broadband and filtered benchmark caches separate.
+
 When a corrected fit includes sham, its shared sham labels are also available at `rec.corrected_sorting_results[mode]["sham"][electrode]`. Use `plot_sorted_spikes(sham=True, artifact_removal=mode)` to plot those labels on raw sham waveforms.
 
 - `median` subtracts the baseline-centered median template from each stimulated arm. `weak_pulse` subtracts a scaled median template from the paired weak arm, using the export’s current ratio. Only configured strong arms get corrected.
 - `four_pulse` fits sample-wise voltage against signed current using the four condition means for each stimulating and listening electrode pair. Each eligible electrode needs two matched amplitudes with both polarities.
 - `polynomial` calls SpikeLab per trial at the recorded pulse time. Options include `artifact_window_ms` and `poly_order`. Blanked samples are stored as `NaN`, and Wave_clus receives only snippets with all samples available.
-- `eraasr` is a [single-pulse adaptation of ERAASR](https://pmc.ncbi.nlm.nih.gov/articles/PMC5833982/). It fits sequential channel and trial components per stimulating electrode and cfg, using the other repeats to correct each target repeat. The channel stage excludes the target, stimulating electrode, flat sham channels, and optional neighbors supplied through `eraasr_channel_exclusions`, a mapping from target channel to reference channels to omit. Supply exclusions only when your channel map is verified. The default ranks are `eraasr_channel_rank=4` and `eraasr_trial_rank=2`. Set the trial rank to zero for the channel-only comparison. `eraasr_window_ms=(0, 10)` is the default correction window, with a 1 ms taper at its end. Samples with unusable voltage are stored as `NaN` within that window.
+- `eraasr` is a [single-pulse adaptation of ERAASR](https://pmc.ncbi.nlm.nih.gov/articles/PMC5833982/). It fits sequential channel and trial components per stimulating electrode and cfg, using the other repeats to correct each target repeat. The channel stage excludes the target, stimulating electrode, flat sham channels, and optional neighbors supplied through `eraasr_channel_exclusions`, a mapping from target channel to reference channels to omit. Supply exclusions only when your channel map is verified. The default ranks are `eraasr_channel_rank=4` and `eraasr_trial_rank=2`. Set the trial rank to zero for the channel-only comparison. `eraasr_window_ms=(0, 60)` is the default correction window, clipped to the available post-pulse samples with a 1 ms taper at the end. The recording saves the window, ranks, and channel exclusions in `rec.artifact_parameters["eraasr"]`. Samples with unusable voltage are stored as `NaN` within that window.
 
 Sham always uses raw voltage. All methods preserve the pre-pulse samples. Template methods subtract from pulse onset through the end of the clip. `subset` is optional and limits the configurations held in memory. Use `overwrite=True` to refit a saved correction. Snapshots include corrected arrays and separate corrected sorting results. Pass a mode string to `Sorter` to use corrections you already computed, or pass the `ArtifactRemover` instance to fill missing arms for the selected configurations.
 
@@ -123,3 +125,57 @@ for rank in (2, 0):
 ```
 
 Snapshots use gzip by default. You can choose `compression="bz2"`, `"xz"`, or `"none"`. Use `include_cache=True` to save raw arms already loaded in memory, and `CL1Recording.load(path, data_root=...)` if you move the export. Load snapshots you trust because they use Python pickle.
+
+### Analyze saved sorted spikes
+
+The Part 2 analysis reads an existing electrode-pooled sort. Each method must have its own pooled sham labels. Start with one electrode for waveform review and run the recording-wide response test once for inference.
+
+```python
+import cl1_explore as cle
+
+rec = cle.CL1Recording.load("fdata/processed/spike-sorting/e1-median-eraasr-sorted.pkl")
+median = cle.SortingAnalysis(rec, artifact_removal="median")
+channels, units = median.quality(electrodes=[34])
+cfg = rec.find_config(2.5, "negative-first")
+median.plot_raster(59, cfg, 34)
+median.plot_overview()
+responses = median.evoked_responses()
+median.plot_latency(responses, 59, cfg)
+trial_outcomes = median.trial_responses(59, cfg, 34)
+```
+
+The histogram counts each trial once per bin. The overview averages stimulated arms equally and shows sham separately. Response tests compare each unit’s trial occupancy against the same unit in sham across fixed 1–5, 5–10, 10–20, 20–40, and 40–60 ms windows, truncated to sortable samples. Tests use one-sided Fisher exact probabilities and Benjamini–Hochberg correction within each recording and method. ERAASR is the primary analysis. Restricting the electrodes makes the output descriptive. A window with incomplete snippet exposure is excluded for that trial in both numerator and denominator. Read mean first-spike latency and sample SD alongside the hit counts and raster.
+
+For a paired review after both methods finish:
+
+```python
+eraasr = cle.SortingAnalysis(rec, artifact_removal="eraasr")
+counts, repeats = median.compare_methods(
+    eraasr, electrodes=[34], arms=[(59, cfg)], include_trials=True
+)
+early = repeats.query("start_ms == 1 and second_hit and not first_hit")
+if not early.empty:
+    median.plot_waveform_review(59, cfg, 34, other=eraasr, trials=early.trial)
+```
+
+An ERAASR-only event can reflect a residual artifact or a clustering difference. Inspect the raw repeats, subtracted template, residuals, control electrodes, and sham unit waveforms before marking a response as waveform-plausible. Pass reviewed keys as `{(stim, cfg, electrode, unit_id, start_ms): True}` to `evoked_responses(reviewed=...)` to apply the timing criteria. Timing classes are operational. Shared sham trials and short clips limit inference. The detector's 0.5 ms peak separation also limits how refractory-period statistics can be interpreted.
+
+### Part 3 dose–response and polarity
+
+From the project root, run `uv run python -m cl1_explore.models --sensitivity`. The workflow reads completed ERAASR sorts, writes trial and binomial tables to `fdata/processed/part3`, and reuses saved posterior draws when input counts match. Use `--prepare-only` to extract labels while sorting is in progress. The four-block dose fit requires all four ERAASR checkpoints. The separate polarity fit requires only e1. Use `--output PATH` for an independent output directory.
+
+The primary event is any assigned spike in [5, 20) ms. Each usable trial contributes once per listening channel. Sham uses the same rule with no stimulator or current. Trial tables retain missing outcomes, counts, and first spike times. One physical trial is shared across listening channels, and spontaneous activity also contributes to observed responses. The likelihood treats the aggregated counts as binomial conditional on the model. Residual shared activity may make posterior intervals too narrow.
+
+Thresholds use the e1 reference block. In threshold columns, `-inf` means already at or above 50% at 0.5 µA; `inf` means 50% was never reached through 9 µA. Blank thresholds indicate no usable data for the pair. The discovery table uses a separate criterion of 10 percentage points above same-channel hv2 sham at 8 µA. Compare `diagnostics_passed`, the fitted-versus-observed calibration plot, and the sensitivity fits before reporting estimates. Shared block shifts and a common current slope are assumptions, especially across blocks with little dose overlap.
+
+```python
+import xarray as xr
+from cl1_explore.models import DoseReport, trials_for_change
+
+print(trials_for_change(.50, change=.20, usable_fraction=.90))
+with xr.open_datatree("fdata/processed/part3/dose-all-5-20ms.nc", engine="h5netcdf") as fit:
+    model = DoseReport(fit)
+    print(model.trial_plan(51, 29, 8, "hv2", change=.20))
+```
+
+The planner assumes equal allocation, independent trials, and one prespecified two-sided comparison at 5% significance and 80% power. It reports feasibility when a 20-point shift would take some posterior draws outside [0, 1]. The example calculation of 93 usable trials per condition applies to 50% versus 70%.

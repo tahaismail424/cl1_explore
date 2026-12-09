@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ..artifact_removal import ArtifactRemover, normalize_mode
+from ..filters import SPIKE_BAND_HZ, SpikeBandpass
 from ..io.recording import (
     CL1Recording,
     EVENT_SEPARATION_MS,
@@ -31,6 +32,7 @@ class Sorter:
     ``subset=None`` selects all available configurations and sham. By default
     their waveforms are pooled, and labels are split back into condition tables.
     Use ``group_by="condition"`` for separate jobs and labels per condition.
+    Set ``bandpass_hz`` to filter corrected traces before detection and extraction.
     """
 
     def __init__(
@@ -44,6 +46,7 @@ class Sorter:
         threshold_multiplier: float = EVENT_THRESHOLD_SIGMAS,
         polarity: str = "below",
         event_window_ms: tuple[float, float] | None = None,
+        bandpass_hz: tuple[float, float] | None = SPIKE_BAND_HZ,
         waveclus_path: str | Path | None = None,
         docker_image: bool | str = False,
         **waveclus_kwargs,
@@ -78,6 +81,7 @@ class Sorter:
         self.threshold_multiplier = multiplier
         self.polarity = polarity
         self.event_window_ms = event_window_ms
+        self.bandpass = SpikeBandpass(recording.recording()["fs"], bandpass_hz) if bandpass_hz is not None else None
         self.waveclus_path = Path(waveclus_path).expanduser() if waveclus_path is not None else None
         self.docker_image = docker_image
         self.waveclus_kwargs = waveclus_kwargs
@@ -115,12 +119,15 @@ class Sorter:
         output: dict[Condition, dict[int, pd.DataFrame]] = {}
         if not self._conditions:
             return output
-        baseline_offsets, noise = _baseline_statistics(self.recording._load_baseline())
         offsets_by_arm = {}
-        start = 0
-        for key, repeats in self.recording.list_arms().items():
-            offsets_by_arm[key] = baseline_offsets[start:start + repeats]
-            start += repeats
+        if self.bandpass is None:
+            baseline_offsets, noise = _baseline_statistics(self.recording._load_baseline())
+            start = 0
+            for key, repeats in self.recording.list_arms().items():
+                offsets_by_arm[key] = baseline_offsets[start:start + repeats]
+                start += repeats
+        else:
+            noise = self.recording._spike_band_noise(self.bandpass)
         # Keep only one condition's clips in memory and pool the much smaller snippets.
         pending = {}
         frame_start = 0
@@ -154,11 +161,17 @@ class Sorter:
         for electrode in stimulating_electrodes:
             key = "sham" if electrode is None else f"{electrode}_{condition}"
             arm = self.recording._arm_for_mode(key, self.artifact_removal)
+            if self.bandpass is not None:
+                arm = self.bandpass.apply(arm, axis=1)
             clips.append(arm)
             provenance.extend((electrode, trial) for trial in range(len(arm)))
-            offsets.append(offsets_by_arm[key])
+            if self.bandpass is None:
+                offsets.append(offsets_by_arm[key])
         combined = clips[0] if len(clips) == 1 else np.concatenate(clips)
-        return combined, provenance, np.concatenate(offsets)
+        # The bandpass removes DC. Use zero rather than centering on pre-pulse
+        # samples that may contain backward ringing from the stimulus.
+        offsets = np.concatenate(offsets) if offsets else np.zeros((len(combined), combined.shape[2]), dtype=np.float32)
+        return combined, provenance, offsets
 
     def _extract_channel(self, clips, provenance, offsets, noise, frame_start, electrode):
         fs = self.recording.recording()["fs"]
@@ -204,6 +217,7 @@ class Sorter:
                     polarity=self.polarity, threshold_multiplier=self.threshold_multiplier,
                     event_window_ms=self.event_window_ms, baseline_noise_uv=float(noise[electrode]) * UV_PER_COUNT,
                     group_by=self.group_by, sorting_conditions=tuple(conditions), unit_scope=f"{run_id}:{electrode}",
+                    bandpass_hz=None if self.bandpass is None else self.bandpass.bandpass_hz,
                 )
                 results[condition][electrode] = events
         return results

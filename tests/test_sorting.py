@@ -39,7 +39,7 @@ def test_sorting_groups_cfg_by_listening_electrode_and_preserves_trial_keys(reco
         return {int(frame): 3 for frame in frames[:-1]}
 
     monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", cluster)
-    result = cle.Sorter(recording, subset=[0, "sham"], group_by="condition", n_workers=2, min_clus=10).sort()
+    result = cle.Sorter(recording, subset=[0, "sham"], group_by="condition", n_workers=2, min_clus=10, bandpass_hz=None).sort()
     assert set(result) == {0, "sham"}
     assert sorted(calls) == [20, 20, 40, 40]
     assert set(result[0]) == set(range(64))
@@ -56,7 +56,7 @@ def test_sorting_groups_cfg_by_listening_electrode_and_preserves_trial_keys(reco
     assert result["sham"][0].attrs["unit_scope"] != events.attrs["unit_scope"]
     assert recording.sorting_results[0][0] is events
 
-    cle.Sorter(recording, subset=[1], min_clus=10).sort()
+    cle.Sorter(recording, subset=[1], min_clus=10, bandpass_hz=None).sort()
     assert set(recording.sorting_results) == {0, 1, "sham"}
 
 
@@ -72,7 +72,7 @@ def test_default_sort_pools_configs_and_sham_per_listening_electrode(recording, 
 
     monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", cluster)
     monkeypatch.setattr("cl1_explore.sorting.sorter.MIN_SNIPPETS", 50)
-    result = cle.Sorter(recording, n_workers=2).sort()
+    result = cle.Sorter(recording, n_workers=2, bandpass_hz=None).sort()
 
     assert sorted(calls) == [80, 80]
     assert [len(result[key][0]) for key in (0, 1, "sham")] == [40, 20, 20]
@@ -128,6 +128,25 @@ def test_artifact_mode_allows_sham_but_requires_correction_before_sorting_stim(r
         cle.Sorter(recording, subset=[9])
 
 
+@pytest.mark.filterwarnings("ignore:ERAASR arm .* skipped .* fits:RuntimeWarning")
+@pytest.mark.parametrize("mode", ["median", "eraasr"])
+def test_sorter_reuses_saved_corrections_with_matching_settings(recording, mode, monkeypatch):
+    cle.ArtifactRemover(recording, mode=mode).apply()
+    saved = recording.corrected_arms[mode].copy()
+    remover = cle.ArtifactRemover(recording, mode=mode)
+
+    def unexpected_correction(*args, **kwargs):
+        pytest.fail("Sorting recalculated a saved correction")
+
+    monkeypatch.setattr(remover, "_correct_electrode", unexpected_correction)
+    monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", lambda *args, **kwargs: {})
+    results = cle.Sorter(recording, artifact_removal=remover).sort()
+
+    assert set(results) == {0, 1, "sham"}
+    assert recording.corrected_sorting_results[mode] == results
+    assert all(recording.corrected_arms[mode][key] is array for key, array in saved.items())
+
+
 def test_plot_sorted_spikes_uses_cluster_labels_and_arm_local_waveforms(recording, monkeypatch):
     from matplotlib import pyplot as plt
 
@@ -142,7 +161,7 @@ def test_plot_sorted_spikes_uses_cluster_labels_and_arm_local_waveforms(recordin
     monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", cluster)
     with pytest.raises(ValueError, match="Run Sorter.sort"):
         recording.plot_sorted_spikes(sham=True)
-    cle.Sorter(recording, subset=[0, "sham"]).sort()
+    cle.Sorter(recording, subset=[0, "sham"], bandpass_hz=None).sort()
     figures = []
     try:
         figures.append(recording.plot_sorted_spikes(sham=True, ncols=3))
@@ -276,3 +295,42 @@ def test_recording_snapshot_round_trip(recording, tmp_path, monkeypatch, compres
     np.testing.assert_array_equal(without_cache.load_arm(sham=True), recording.load_arm(sham=True))
     with pytest.raises(FileNotFoundError):
         cle.CL1Recording.load(path, data_root=tmp_path / "unavailable").load_arm(sham=True)
+
+
+@pytest.mark.parametrize("sorting_options", [{}, {"bandpass_hz": (500, 4500)}])
+def test_bandpass_sorted_waveforms_match_filtered_trial_and_plot(recording, monkeypatch, sorting_options):
+    from matplotlib import pyplot as plt
+
+    from cl1_explore.filters import SPIKE_BAND_HZ, SpikeBandpass
+    from cl1_explore.io.recording import UV_PER_COUNT
+
+    raw = recording.load_arm(51, microvolts=False, from_cache=False)
+    raw[0, 300, 0] -= 100
+    raw.tofile(recording.data_root / "51_0.bin")
+    remover = cle.ArtifactRemover(recording, mode="median")
+    remover.apply()
+    clustered = []
+
+    def cluster(waveforms, frames, *args, **kwargs):
+        clustered.append(waveforms.copy())
+        return dict.fromkeys(frames, 1)
+
+    monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", cluster)
+    monkeypatch.setattr("cl1_explore.sorting.sorter.MIN_SNIPPETS", 1)
+    tables = cle.Sorter(
+        recording, artifact_removal="median", subset=[0], **sorting_options,
+    ).sort()
+    events = tables[0][0]
+    band = sorting_options.get("bandpass_hz", SPIKE_BAND_HZ)
+    assert events.attrs["bandpass_hz"] == band
+    row = events.iloc[0]
+    raw_counts = recording.corrected_arms["median"][f"{int(row['stim_electrode'])}_0"]
+    trial = raw_counts[int(row["trial"]), :, 0]
+    peak = int(row["sample"])
+    expected = SpikeBandpass(25000, band).apply(trial)[peak - 25:peak + 26] * UV_PER_COUNT
+    np.testing.assert_allclose(clustered[0][0], expected)
+    fig = recording.plot_sorted_spikes(listening_electrode=0, cfg=0, artifact_removal="median")
+    try:
+        np.testing.assert_allclose(fig.axes[0].collections[0].get_segments()[0][:, 1], expected)
+    finally:
+        plt.close(fig)

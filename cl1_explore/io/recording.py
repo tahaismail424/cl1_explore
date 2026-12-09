@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from ..artifact_removal import normalize_mode
+from ..filters import SPIKE_BAND_HZ, SpikeBandpass
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -217,18 +218,34 @@ class CL1Recording:
             start = stop
         return baseline
 
-    def calc_summary(self) -> None:
+    def _spike_band_noise(
+        self, bandpass: SpikeBandpass, channels: slice | np.ndarray = slice(None),
+    ) -> np.ndarray:
+        pre = self.recording()["pre"]
+        if self.list_arms().get("sham"):
+            sham = self._cached_or_read_arm("sham")[:, :, channels]
+            baseline = bandpass.apply(sham, axis=1)[:, :pre].copy()
+        else:
+            baseline = bandpass.apply(self._load_baseline(channels), axis=1)
+        return _baseline_statistics(baseline)[1]
+
+    def calc_summary(self, *, bandpass_hz: tuple[float, float] | None = SPIKE_BAND_HZ) -> None:
         """Summarize raw clips and list candidate peak times in the inclusive 1–5 ms window.
 
-        Noise is pooled across the recording's pre-pulse samples by channel.
+        The spike-band threshold uses filtered sham baseline noise when available.
+        Mean and extrema describe the original voltage.
         Event counts are missing when the baseline noise is zero or unavailable.
         """
-        self.cache_data()
         entry = self.recording()
+        bandpass = SpikeBandpass(entry["fs"], bandpass_hz) if bandpass_hz is not None else None
+        self.cache_data()
         arms = entry["arms"]
         min_gap = int(EVENT_SEPARATION_MS * entry["fs"] / 1000)
         times_ms = self.time_ms()
-        offsets, noise = _baseline_statistics(self._load_baseline())
+        if bandpass is None:
+            offsets, noise = _baseline_statistics(self._load_baseline())
+        else:
+            noise = self._spike_band_noise(bandpass)
 
         frames = []
         start = 0
@@ -239,9 +256,11 @@ class CL1Recording:
             means = trials.mean(axis=1) * UV_PER_COUNT
             repeats, electrodes = means.shape
             stop = start + repeats
-            event_times = _threshold_event_times(
-                trials, offsets[start:stop], noise, times_ms, min_gap
-            )
+            if bandpass is None:
+                event_times = _threshold_event_times(trials, offsets[start:stop], noise, times_ms, min_gap)
+            else:
+                filtered = bandpass.apply(trials, axis=1)
+                event_times = _threshold_event_times(filtered, np.zeros_like(means), noise, times_ms, min_gap)
             event_counts = pd.array([len(times) for times in event_times], dtype="Int64")
             event_counts[np.tile(~(noise > 0), repeats)] = pd.NA
             start = stop
@@ -259,6 +278,7 @@ class CL1Recording:
                 "threshold_event_times_ms": event_times,
             }))
         self.summary = pd.concat(frames, ignore_index=True)
+        self.summary.attrs["bandpass_hz"] = None if bandpass is None else bandpass.bandpass_hz
 
     def plot_trial(
         self,
@@ -360,7 +380,7 @@ class CL1Recording:
         threshold_levels = []
         pre = self.recording()["pre"]
         if show_threshold and pre:
-            if self.summary is None:
+            if self.summary is None or self.summary.attrs.get("bandpass_hz") is not None:
                 channel = slice(listening_electrode, listening_electrode + 1)
                 _, noise = _baseline_statistics(self._load_baseline(channel))
                 noise_uv = noise[0] * UV_PER_COUNT
@@ -401,12 +421,14 @@ class CL1Recording:
         polarity: str = "both",
         event_window_ms: tuple[float, float] | None = None,
         artifact_removal: str | None = None,
+        bandpass_hz: tuple[float, float] | None = SPIKE_BAND_HZ,
         ax: Axes | None = None,
     ) -> Axes:
         """Overlay ±1 ms of baseline-centered voltage around candidate peak times.
 
         Pass trial=None to overlay all repeats of the selected arm or sham.
-        Select 'both', 'below', or 'above' relative to each trial's pre-pulse median.
+        Select 'both', 'below', or 'above' in the requested spike band.
+        Pass bandpass_hz=None to use voltage relative to the pre-pulse median.
         The optional inclusive window uses time relative to pulse or sham alignment.
         New detector settings add a timestamp column populated for each plotted row.
         """
@@ -427,11 +449,14 @@ class CL1Recording:
             window_label = f"{lower!r}_to_{upper!r}ms"
 
         mode = None if sham else normalize_mode(artifact_removal)
+        entry = self.recording()
+        bandpass = SpikeBandpass(entry["fs"], bandpass_hz) if bandpass_hz is not None else None
+        band = None if bandpass is None else bandpass.bandpass_hz
         counts = self._channel_counts(listening_electrode, stim_electrode, cfg, sham, mode)
         if trial is not None:
             self._validate_trial(trial, len(counts))
         if self.summary is None:
-            self.calc_summary()
+            self.calc_summary(bandpass_hz=band)
         summary = self.summary
         matches = summary["sham"].eq(sham) & summary["electrode"].eq(listening_electrode)
         if not sham:
@@ -441,17 +466,29 @@ class CL1Recording:
         selected = summary.loc[matches, ["trial", "baseline_noise_uv"]]
         counts = counts[selected["trial"].to_numpy()]
 
-        entry = self.recording()
         times_ms = self.time_ms()
-        noise_uv = selected["baseline_noise_uv"].to_numpy()
         pre = entry["pre"]
-        offsets = np.median(counts[:, :pre], axis=1) if pre else np.zeros(len(counts))
+        same_band = summary.attrs.get("bandpass_hz") == band
+        if same_band:
+            noise_uv = float(selected["baseline_noise_uv"].iloc[0])
+        else:
+            channel = slice(listening_electrode, listening_electrode + 1)
+            if bandpass is None:
+                _, noise = _baseline_statistics(self._load_baseline(channel))
+            else:
+                noise = self._spike_band_noise(bandpass, channel)
+            noise_uv = float(noise[0]) * UV_PER_COUNT
+        if bandpass is not None:
+            counts = bandpass.apply(counts)
+        offsets = np.median(counts[:, :pre], axis=1) if pre and bandpass is None else np.zeros(len(counts))
         column = "threshold_event_times_ms"
         settings = (multiplier, polarity, event_window_ms)
-        if mode or settings != (EVENT_THRESHOLD_SIGMAS, "both", EARLY_WINDOW_MS):
+        if mode or not same_band or settings != (EVENT_THRESHOLD_SIGMAS, "both", EARLY_WINDOW_MS):
             if mode:
                 column += f"_corrected_{mode}"
             column += f"_{multiplier!r}x_{polarity}_{window_label}"
+            if band is not None:
+                column += f"_bp{band[0]!r}-{band[1]!r}Hz"
             if column not in summary:
                 summary[column] = pd.Series(pd.NA, index=summary.index, dtype=object)
             missing = summary.loc[selected.index, column].isna().to_numpy()
@@ -460,7 +497,7 @@ class CL1Recording:
                 detected = _threshold_event_times(
                     counts[missing, :, None],
                     offsets[missing, None],
-                    np.array([float(noise_uv[0]) / UV_PER_COUNT]),
+                    np.array([noise_uv / UV_PER_COUNT]),
                     times_ms,
                     int(EVENT_SEPARATION_MS * entry["fs"] / 1000),
                     multiplier=multiplier,
@@ -487,7 +524,7 @@ class CL1Recording:
             for waveform in waveforms:
                 ax.plot(*waveform.T, color="tab:blue", alpha=0.4, linewidth=0.9)
         if not waveforms:
-            message = "No threshold events" if (noise_uv > 0).any() else "No usable baseline noise"
+            message = "No threshold events" if noise_uv > 0 else "No usable baseline noise"
             ax.text(0.5, 0.5, message, ha="center", va="center", transform=ax.transAxes)
         repeat_label = f"{len(counts)} trials" if trial is None else f"trial {trial}"
         if mode:
@@ -579,6 +616,8 @@ class CL1Recording:
 
         fs = self.recording()["fs"]
         pre = self.recording()["pre"]
+        bandpass_hz = next(iter(channels.values())).attrs.get("bandpass_hz")
+        bandpass = SpikeBandpass(fs, bandpass_hz) if bandpass_hz is not None else None
         radius = max(1, round(WAVEFORM_HALF_WIDTH_MS * fs / 1000))
         relative_samples = np.arange(-radius, radius + 1)
         relative_ms = relative_samples * (1000 / fs)
@@ -593,8 +632,14 @@ class CL1Recording:
                 repeats = events["trial"].to_numpy()
                 peaks = events["sample"].to_numpy()
                 samples = peaks[:, None] + relative_samples
-                offsets = np.median(arm[repeats, :pre, electrode], axis=1) if pre else np.zeros(len(repeats))
-                chunks.append((arm[repeats[:, None], samples, electrode] - offsets[:, None]) * UV_PER_COUNT)
+                if bandpass is None:
+                    offsets = np.median(arm[repeats, :pre, electrode], axis=1) if pre else np.zeros(len(repeats))
+                    waveforms = arm[repeats[:, None], samples, electrode] - offsets[:, None]
+                else:
+                    selected, inverse = np.unique(repeats, return_inverse=True)
+                    filtered = bandpass.apply(arm[selected, :, electrode])
+                    waveforms = filtered[inverse[:, None], samples]
+                chunks.append(waveforms * UV_PER_COUNT)
 
             voltage = np.concatenate(chunks)
             segments = np.stack((np.broadcast_to(relative_ms, voltage.shape), voltage), axis=-1)

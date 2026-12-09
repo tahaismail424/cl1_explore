@@ -96,13 +96,13 @@ def test_corrected_data_drives_plots_and_sorting_and_survives_snapshot(pulses, m
     with pytest.raises(ValueError, match="Run ArtifactRemover"):
         pulses.plot_trial(0, 0, stim_electrode=51, artifact_removal="median")
     with pytest.raises(ValueError, match="Run ArtifactRemover"):
-        pulses.plot_spikes(0, 0, stim_electrode=51, artifact_removal="median")
+        pulses.plot_spikes(0, 0, stim_electrode=51, artifact_removal="median", bandpass_hz=None)
     with pytest.raises(ValueError, match="Run ArtifactRemover"):
         pulses.plot_sorted_spikes(0, artifact_removal="median")
 
-    raw = cle.Sorter(pulses, subset=[0]).sort()[0][0]
+    raw = cle.Sorter(pulses, subset=[0], bandpass_hz=None).sort()[0][0]
     remover = cle.ArtifactRemover(pulses, mode="median")
-    corrected = cle.Sorter(pulses, subset=[0, "sham"], artifact_removal=remover).sort()[0][0]
+    corrected = cle.Sorter(pulses, subset=[0, "sham"], artifact_removal=remover, bandpass_hz=None).sort()[0][0]
     assert len(raw) > len(corrected)
     assert corrected["sample"].tolist() == [110]
     assert pulses.sorting_results[0][0] is raw
@@ -110,7 +110,7 @@ def test_corrected_data_drives_plots_and_sorting_and_survives_snapshot(pulses, m
     assert pulses.corrected_sorting_results["median"][0][0] is corrected
 
     trace = pulses.plot_trial(0, 0, stim_electrode=51, artifact_removal="median")
-    peaks = pulses.plot_spikes(0, 0, stim_electrode=51, artifact_removal="median")
+    peaks = pulses.plot_spikes(0, 0, stim_electrode=51, artifact_removal="median", bandpass_hz=None)
     units = pulses.plot_sorted_spikes(0, artifact_removal="median")
     try:
         np.testing.assert_allclose(trace.lines[0].get_ydata()[80], 10 * UV_PER_COUNT)
@@ -140,7 +140,7 @@ def test_sorter_excludes_a_waveform_that_overlaps_polynomial_blanking(pulses, mo
 
     monkeypatch.setattr(artifact_removal, "remove_stim_artifacts", blank)
     remover = cle.ArtifactRemover(pulses, mode="polynomial")
-    events = cle.Sorter(pulses, subset=[0], artifact_removal=remover).sort()[0][0]
+    events = cle.Sorter(pulses, subset=[0], artifact_removal=remover, bandpass_hz=None).sort()[0][0]
     assert 110 not in events["sample"].to_numpy()
 
 
@@ -156,13 +156,13 @@ def test_leave_one_out_median_matches_independent_fits(n):
 @pytest.mark.parametrize("mode", ["median", "weak_pulse", "four_pulse"])
 def test_cross_validation_injects_at_unoccupied_positions_and_saves_rows(pulses, mode):
     remover = cle.ArtifactRemover(pulses, mode=mode, n_jobs=2)
-    waveform = remover.synthetic_waveform(51, 0, 0, min_waveforms=3, amplitude_uv=10)
+    waveform = remover.synthetic_waveform(51, 0, 0, min_waveforms=3, amplitude_uv=10, bandpass_hz=None)
     assert waveform.shape == (51,)
     assert waveform[25] == pytest.approx(-10)
 
     prefix, rows = remover.cross_validate(
         subset=[0], stim_electrodes=[51], listening_electrodes=[0, 1],
-        positions_ms=[2.4, 4], min_waveforms=3, amplitude_uv=10,
+        positions_ms=[2.4, 4], min_waveforms=3, amplitude_uv=10, bandpass_hz=None,
     )
     first = rows.query("trial == 0 and electrode == 0").iloc[0]
     assert first["template_source"] == "sham"
@@ -185,7 +185,7 @@ def test_cross_validation_injects_at_unoccupied_positions_and_saves_rows(pulses,
 
     prefix, injected = remover.cross_validate(
         subset=[0], stim_electrodes=[51], listening_electrodes=[0, 1],
-        positions_ms=[2.4, 4], min_waveforms=3, amplitude_uv=10,
+        positions_ms=[2.4, 4], min_waveforms=3, amplitude_uv=10, bandpass_hz=None,
         inject_at_control_crossings=True,
     )
     first = injected.query("trial == 0 and electrode == 0").iloc[0]
@@ -267,3 +267,63 @@ def test_plot_trials_overlays_selected_repeats_and_averages_available_samples(pu
         assert sham_ax.lines[1].get_label() == "Sham alignment"
     finally:
         plt.close(fig)
+
+
+def test_bandpass_validation_uses_filtered_noise_for_templates_and_detection(pulses, monkeypatch):
+    from cl1_explore.artifact_removal import validation
+    from cl1_explore.filters import SPIKE_BAND_HZ, SpikeBandpass
+    from cl1_explore.io.recording import _baseline_statistics
+
+    remover = cle.ArtifactRemover(pulses, mode="median")
+    options = dict(subset=[0], listening_electrodes=[0], min_waveforms=3, amplitude_uv=10,
+                   inject_at_control_crossings=True)
+    broadband, original = remover.cross_validate(**options, bandpass_hz=None)
+    sham = pulses.load_arm(sham=True, microvolts=False)[:, :, :1]
+    filtered_sham = SpikeBandpass(25000).apply(sham, axis=1)
+    _, noise = _baseline_statistics(filtered_sham[:, :50].copy())
+    detect = validation._threshold_event_times
+    template_calls = []
+
+    def check_detector(traces, offsets, sigma, *args, **kwargs):
+        if kwargs["window"] is None:
+            np.testing.assert_allclose(traces, filtered_sham)
+            np.testing.assert_allclose(sigma, noise)
+            template_calls.append(1)
+        return detect(traces, offsets, sigma, *args, **kwargs)
+
+    monkeypatch.setattr(validation, "_threshold_event_times", check_detector)
+    prefix, filtered = remover.cross_validate(**options)
+    assert template_calls == [1]
+    assert prefix != broadband
+    assert f"{broadband}_synthetic_detection_rate" in pulses.summary
+    settings = pulses.summary.attrs["artifact_cross_validation"][prefix]
+    assert settings["bandpass_hz"] == settings["template_detection_bandpass_hz"] == SPIKE_BAND_HZ
+    np.testing.assert_allclose(filtered["injected_amplitude_uv"], original["injected_amplitude_uv"])
+    np.testing.assert_allclose(filtered["detection_threshold_uv"], noise[0] * 4 * UV_PER_COUNT)
+    assert filtered["attempted_positions_ms"].map(len).eq(5).all()
+    assert filtered["synthetic_detection_rate"].gt(0).all()
+
+
+def test_corrected_spike_plot_uses_filtered_noise_with_an_old_broadband_summary(pulses):
+    from matplotlib import pyplot as plt
+
+    from cl1_explore.filters import SPIKE_BAND_HZ, SpikeBandpass
+    from cl1_explore.io.recording import _baseline_statistics, _threshold_event_times
+
+    pulses.calc_summary(bandpass_hz=None)
+    cle.ArtifactRemover(pulses, mode="median").apply()
+    bandpass = SpikeBandpass(25000)
+    sham = pulses.load_arm(sham=True, microvolts=False)[:, :, :1]
+    _, noise = _baseline_statistics(bandpass.apply(sham, axis=1)[:, :50].copy())
+    corrected = pulses.load_arm(51, artifact_removal="median", microvolts=False)[:, :, :1]
+    filtered = bandpass.apply(corrected, axis=1)
+    expected = _threshold_event_times(filtered, np.zeros((3, 1)), noise, pulses.time_ms(), 12, window=None)
+    ax = pulses.plot_spikes(None, 0, stim_electrode=51, artifact_removal="median")
+    try:
+        rows = pulses.summary.query("stim_electrode == 51 and cfg == 0 and electrode == 0")
+        assert rows["threshold_event_times_ms_corrected_median_4.0x_both_full_clip_bp300.0-6000.0Hz"].tolist() == expected
+    finally:
+        plt.close(ax.figure)
+    pulses.calc_summary()
+    assert pulses.summary.attrs["bandpass_hz"] == SPIKE_BAND_HZ
+    np.testing.assert_allclose(pulses.summary.loc[pulses.summary.electrode.eq(0), "baseline_noise_uv"], noise[0] * UV_PER_COUNT)
