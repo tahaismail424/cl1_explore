@@ -68,7 +68,7 @@ recording.save("e1-sorting.snapshot")
 restored = cle.CL1Recording.load("e1-sorting.snapshot")
 ```
 
-Pass `subset=[0, "sham"]` for cfg 0 and sham, or leave it unspecified for every available condition. Sorting pools repeats and stimulation electrodes within each cfg for one listening electrode. Each row retains the stimulating electrode, stored trial, peak sample, and time in that clip. Unit IDs are local to each result table. A missing unit ID means the candidate was left unassigned or there were too few snippets for Wave_clus. Adjustable detection settings include `threshold_multiplier`, `polarity`, and `event_window_ms`. Additional keywords such as `min_clus` go to the SpikeInterface wrapper.
+Pass `subset=[0, "sham"]` for cfg 0 and sham, or leave it unspecified for every available condition. By default, Wave_clus fits once per listening electrode using snippets from all selected conditions, including raw sham when selected. Pass `group_by="condition"` to fit each cfg or sham separately. Results remain indexed by cfg or sham and listening electrode. Match `events.attrs["unit_scope"]` across tables before comparing unit IDs. Each row retains the cfg, stimulating electrode, stored trial, peak sample, and time within the clip. A missing unit ID means the candidate was left unassigned or there were too few snippets for Wave_clus. Adjustable detection settings include `threshold_multiplier`, `polarity`, and `event_window_ms`. Additional keywords such as `min_clus` go to the SpikeInterface wrapper.
 
 ## Artifact removal
 
@@ -85,9 +85,12 @@ rec.plot_sorted_spikes(34, cfg=0, artifact_removal="median")
 events = rec.corrected_sorting_results["median"][0][34]
 ```
 
+When a corrected fit includes sham, its shared sham labels are also available at `rec.corrected_sorting_results[mode]["sham"][electrode]`. Use `plot_sorted_spikes(sham=True, artifact_removal=mode)` to plot those labels on raw sham waveforms.
+
 - `median` subtracts the baseline-centered median template from each stimulated arm. `weak_pulse` subtracts a scaled median template from the paired weak arm, using the export’s current ratio. Only configured strong arms get corrected.
 - `four_pulse` fits sample-wise voltage against signed current using the four condition means for each stimulating and listening electrode pair. Each eligible electrode needs two matched amplitudes with both polarities.
 - `polynomial` calls SpikeLab per trial at the recorded pulse time. Options include `artifact_window_ms` and `poly_order`. Blanked samples are stored as `NaN`, and Wave_clus receives only snippets with all samples available.
+- `eraasr` is a [single-pulse adaptation of ERAASR](https://pmc.ncbi.nlm.nih.gov/articles/PMC5833982/). It fits sequential channel and trial components per stimulating electrode and cfg, using the other repeats to correct each target repeat. The channel stage excludes the target, stimulating electrode, flat sham channels, and optional neighbors supplied through `eraasr_channel_exclusions`, a mapping from target channel to reference channels to omit. Supply exclusions only when your channel map is verified. The default ranks are `eraasr_channel_rank=4` and `eraasr_trial_rank=2`. Set the trial rank to zero for the channel-only comparison. `eraasr_window_ms=(0, 10)` is the default correction window, with a 1 ms taper at its end. Samples with unusable voltage are stored as `NaN` within that window.
 
 Sham always uses raw voltage. All methods preserve the pre-pulse samples. Template methods subtract from pulse onset through the end of the clip. `subset` is optional and limits the configurations held in memory. Use `overwrite=True` to refit a saved correction. Snapshots include corrected arrays and separate corrected sorting results. Pass a mode string to `Sorter` to use corrections you already computed, or pass the `ArtifactRemover` instance to fill missing arms for the selected configurations.
 
@@ -106,5 +109,17 @@ rec.save("e1-validation.pkl")
 Templates are 4×-noise median waveforms from sham by default, with a fallback to SpikeLab-corrected snippets beyond the first 5 ms in the same arm. A fallback template excludes the held-out repeat. Detection noise is calibrated from sham so it stays fixed across held-out trials and methods. `amplitude_uv` fixes the absolute peak magnitude for comparisons. Omit it to use the measured template amplitude.
 
 Each held-out clip is tested independently at 1, 2, 3, 4, and 5 ms by default. A position is skipped when the corrected control contains a peak within ±0.2 ms of it. The three template methods subtract an in-fold fit and SpikeLab refits each injected trial. Results include the control peaks, occupied positions, attempted positions, matched detections, and detection rate. Control crossings may include native spikes. Treat them as background crossings when estimating false alarms. Missing templates or zero attempts give a missing recovery rate. Settings and the result columns are preserved in `rec.summary` when saving a snapshot.
+
+ERAASR evaluates isolated injections through the fixed components for each held-out repeat. Channel-only results are stored under a separate `cv_eraasr_channel_only_…` prefix. For example, run both stages and the ablation on a pilot arm before comparing the five artifact methods on the strong configurations in `experiments/exploration.ipynb`.
+
+```python
+for rank in (2, 0):
+    remover = cle.ArtifactRemover(rec, mode="eraasr", eraasr_trial_rank=rank)
+    prefix, rows = remover.cross_validate(
+        subset=[0, 2], stim_electrodes=[59], listening_electrodes=[34, 18],
+        multiplier=4, amplitude_uv=30,
+    )
+    print(prefix, rows["synthetic_detection_rate"].mean())
+```
 
 Snapshots use gzip by default. You can choose `compression="bz2"`, `"xz"`, or `"none"`. Use `include_cache=True` to save raw arms already loaded in memory, and `CL1Recording.load(path, data_root=...)` if you move the export. Load snapshots you trust because they use Python pickle.

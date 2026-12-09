@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .eraasr import clean_arm as clean_eraasr_arm
+
 if TYPE_CHECKING:
     import pandas as pd
 
@@ -20,8 +22,8 @@ def normalize_mode(mode: str | None) -> str | None:
     name = {"median_subtraction": "median", "spikelab_polynomial": "polynomial", "spikelab": "polynomial"}.get(name, name)
     if name == "none":
         return None
-    if name not in {"median", "weak_pulse", "four_pulse", "polynomial"}:
-        raise ValueError("Choose artifact removal 'median', 'weak_pulse', 'four_pulse', or 'polynomial'")
+    if name not in {"median", "weak_pulse", "four_pulse", "polynomial", "eraasr"}:
+        raise ValueError("Choose artifact removal 'median', 'weak_pulse', 'four_pulse', 'polynomial', or 'eraasr'")
     return name
 
 
@@ -31,6 +33,9 @@ class ArtifactRemover:
     def __init__(
         self, recording: "CL1Recording", *, mode: str = "median", n_jobs: int = 1,
         artifact_window_ms: float = 10.0, poly_order: int = 3,
+        eraasr_channel_rank: int = 4, eraasr_trial_rank: int = 2,
+        eraasr_window_ms: tuple[float, float] = (0.0, 10.0),
+        eraasr_channel_exclusions: dict[int, tuple[int, ...]] | None = None,
     ):
         if isinstance(n_jobs, bool) or not isinstance(n_jobs, Integral) or n_jobs < 1:
             raise ValueError("n_jobs must be a positive integer")
@@ -45,6 +50,24 @@ class ArtifactRemover:
         self.n_jobs = n_jobs
         self.artifact_window_ms = artifact_window_ms
         self.poly_order = poly_order
+        for name, rank, minimum in (("eraasr_channel_rank", eraasr_channel_rank, 1),
+                                    ("eraasr_trial_rank", eraasr_trial_rank, 0)):
+            if isinstance(rank, bool) or not isinstance(rank, Integral) or rank < minimum:
+                raise ValueError(f"{name} must be an integer ≥ {minimum}")
+        start, stop = map(float, eraasr_window_ms)
+        if not (np.isfinite(start) and np.isfinite(stop) and 0 <= start < stop):
+            raise ValueError("eraasr_window_ms must be finite, increasing, and post-pulse")
+        exclusions = {key: tuple(values) for key, values in (eraasr_channel_exclusions or {}).items()}
+        from ..io.recording import N_ELECTRODES
+
+        for target, neighbors in exclusions.items():
+            if any(isinstance(ch, bool) or not isinstance(ch, Integral) or not 0 <= ch < N_ELECTRODES
+                   for ch in (target, *neighbors)):
+                raise ValueError(f"ERAASR channel exclusions must contain channel IDs from 0 to {N_ELECTRODES - 1}")
+        self.eraasr_channel_rank = int(eraasr_channel_rank)
+        self.eraasr_trial_rank = int(eraasr_trial_rank)
+        self.eraasr_window_ms = (start, stop)
+        self.eraasr_channel_exclusions = {int(key): tuple(sorted(set(values))) for key, values in exclusions.items()}
 
     def apply(self, subset=None, *, overwrite: bool = False) -> "CL1Recording":
         """Correct all eligible arms, or the requested cfg numbers. Sham is skipped."""
@@ -56,10 +79,11 @@ class ArtifactRemover:
             (electrode, {cfg: key for cfg, key in group.items() if overwrite or key not in cached})
             for electrode, group in jobs.items()
         ]
+        usable = self._eraasr_usable_channels() if self.mode == "eraasr" and any(group for _, group in pending) else None
         with ThreadPoolExecutor(max_workers=self.n_jobs) as executor:
             def correct(job):
                 electrode, group = job
-                return self._correct_electrode(electrode, group, arms, weak, currents)
+                return self._correct_electrode(electrode, group, arms, weak, currents, usable)
 
             corrected = {}
             for result in executor.map(correct, (job for job in pending if job[1])):
@@ -71,7 +95,30 @@ class ArtifactRemover:
     def _parameters(self):
         if self.mode == "polynomial":
             return {"artifact_window_ms": self.artifact_window_ms, "poly_order": self.poly_order}
+        if self.mode == "eraasr":
+            return {
+                "eraasr_channel_rank": self.eraasr_channel_rank, "eraasr_trial_rank": self.eraasr_trial_rank,
+                "eraasr_window_ms": self.eraasr_window_ms,
+                "eraasr_channel_exclusions": self.eraasr_channel_exclusions.copy(),
+            }
         return {}
+
+    def _eraasr_usable_channels(self):
+        if self.recording.list_arms().get("sham"):
+            sham = self.recording._cached_or_read_arm("sham")
+            return sham.max(axis=(0, 1)) != sham.min(axis=(0, 1))
+        from ..io.recording import N_ELECTRODES
+
+        return np.ones(N_ELECTRODES, dtype=bool)
+
+    def _eraasr(self, raw, electrode, key, usable, *, targets=None, keep_projections=False):
+        entry = self.recording.recording()
+        return clean_eraasr_arm(
+            raw, pre=entry["pre"], fs=entry["fs"], stim_electrode=electrode,
+            channel_rank=self.eraasr_channel_rank, trial_rank=self.eraasr_trial_rank,
+            window_ms=self.eraasr_window_ms, exclusions=self.eraasr_channel_exclusions,
+            usable_channels=usable, targets=targets, keep_projections=keep_projections, arm_key=key,
+        )
 
     def _correction_jobs(self, subset):
         entry = self.recording.recording()
@@ -117,16 +164,20 @@ class ArtifactRemover:
         self, *, multiplier: float = 4.0, subset=None, stim_electrodes=None,
         listening_electrodes=None, positions_ms=(1, 2, 3, 4, 5), tolerance_ms: float = 0.2,
         min_waveforms: int = 5, polarity: str = "below", amplitude_uv: float | None = None,
+        inject_at_control_crossings: bool = False,
     ) -> tuple[str, "pd.DataFrame"]:
         """Benchmark synthetic recovery and add per-trial results to recording.summary.
 
-        Return the column prefix and the result rows for this run.
+        Set `inject_at_control_crossings=True` to inject at all latencies with
+        a template, including those with a crossing in the uninjected trace.
+        Control crossings are recorded in both modes. Return the column prefix
+        and the result rows for this run.
         """
         from .validation import cross_validate
 
         return cross_validate(
             self, multiplier, subset, stim_electrodes, listening_electrodes, positions_ms,
-            tolerance_ms, min_waveforms, polarity, amplitude_uv,
+            tolerance_ms, min_waveforms, polarity, amplitude_uv, inject_at_control_crossings,
         )
 
     @staticmethod
@@ -142,9 +193,11 @@ class ArtifactRemover:
             raise ValueError("four_pulse requires two matched current amplitudes with both polarity labels")
         return currents
 
-    def _correct_electrode(self, electrode, group, arms, weak, currents):
+    def _correct_electrode(self, electrode, group, arms, weak, currents, usable):
         pre = self.recording.recording()["pre"]
         read = self.recording._cached_or_read_arm
+        if self.mode == "eraasr":
+            return {key: self._eraasr(read(key), electrode, key, usable).traces for key in group.values()}
 
         def template(raw, reduce):
             traces = raw.astype(np.float32)

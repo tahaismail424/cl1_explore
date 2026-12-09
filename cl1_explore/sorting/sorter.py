@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from numbers import Integral
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -25,11 +26,11 @@ Condition = int | str
 
 
 class Sorter:
-    """Pool trials by cfg (or sham) and sort each listening electrode independently.
+    """Sort each listening electrode independently across the selected conditions.
 
-    ``subset=None`` selects all available configurations and sham. Unit IDs are
-    local to the configuration and listening electrode. Workers run separate
-    Wave_clus jobs. Extra keywords are forwarded to the SpikeInterface wrapper.
+    ``subset=None`` selects all available configurations and sham. By default
+    their waveforms are pooled, and labels are split back into condition tables.
+    Use ``group_by="condition"`` for separate jobs and labels per condition.
     """
 
     def __init__(
@@ -39,6 +40,7 @@ class Sorter:
         n_workers: int = 1,
         artifact_removal: str | ArtifactRemover | None = None,
         subset: Sequence[Condition] | str | None = None,
+        group_by: str = "electrode",
         threshold_multiplier: float = EVENT_THRESHOLD_SIGMAS,
         polarity: str = "below",
         event_window_ms: tuple[float, float] | None = None,
@@ -48,6 +50,8 @@ class Sorter:
     ):
         if isinstance(n_workers, bool) or not isinstance(n_workers, Integral) or n_workers < 1:
             raise ValueError("n_workers must be a positive integer")
+        if group_by not in {"electrode", "condition"}:
+            raise ValueError("group_by must be 'electrode' or 'condition'")
         self.remover = artifact_removal if isinstance(artifact_removal, ArtifactRemover) else None
         if self.remover is not None and self.remover.recording is not recording:
             raise ValueError("ArtifactRemover must belong to the recording being sorted")
@@ -64,6 +68,7 @@ class Sorter:
 
         self.recording = recording
         self.n_workers = int(n_workers)
+        self.group_by = group_by
         if self.remover is not None:
             self.artifact_removal = self.remover.mode
         elif artifact_removal == "mena":
@@ -116,20 +121,29 @@ class Sorter:
         for key, repeats in self.recording.list_arms().items():
             offsets_by_arm[key] = baseline_offsets[start:start + repeats]
             start += repeats
-        # MATLAB already runs out of process, so the workers can share the input arrays.
+        # Keep only one condition's clips in memory and pool the much smaller snippets.
+        pending = {}
+        frame_start = 0
         with ThreadPoolExecutor(max_workers=self.n_workers) as executor:
             for condition, stimulating_electrodes in self._conditions.items():
                 clips, provenance, offsets = self._load_condition(
                     condition, stimulating_electrodes, offsets_by_arm
                 )
-                mode = None if condition == "sham" else self.artifact_removal
-                sort_channel = partial(self._sort_channel, clips, provenance, offsets, noise, mode)
-                output[condition] = dict(enumerate(executor.map(sort_channel, range(clips.shape[2]))))
-                del sort_channel, clips
+                extract = partial(self._extract_channel, clips, provenance, offsets, noise, frame_start)
+                snippets = list(executor.map(extract, range(clips.shape[2])))
+                frame_count = clips.shape[0] * clips.shape[1]
+                del extract, clips
+                if self.group_by == "condition":
+                    output.update(self._cluster_conditions(executor, {condition: snippets}, noise))
+                else:
+                    pending[condition] = snippets
+                    frame_start += frame_count
+            if pending:
+                output = self._cluster_conditions(executor, pending, noise)
         for condition, tables in output.items():
             if condition == "sham" or self.artifact_removal is None:
                 self.recording.sorting_results[condition] = tables
-            else:
+            if self.artifact_removal and (condition != "sham" or (stimulated and self.group_by == "electrode")):
                 self.recording.corrected_sorting_results.setdefault(self.artifact_removal, {})[condition] = tables
         return output
 
@@ -146,7 +160,7 @@ class Sorter:
         combined = clips[0] if len(clips) == 1 else np.concatenate(clips)
         return combined, provenance, np.concatenate(offsets)
 
-    def _sort_channel(self, clips, provenance, offsets, noise, mode, electrode: int) -> pd.DataFrame:
+    def _extract_channel(self, clips, provenance, offsets, noise, frame_start, electrode):
         fs = self.recording.recording()["fs"]
         times_ms = self.recording.time_ms()
         channel = slice(electrode, electrode + 1)
@@ -168,21 +182,40 @@ class Sorter:
                         continue
                     waveforms.append(waveform)
                     # A unique frame for each snippet. Original times remain local to the trial.
-                    rows.append((stim_electrode, repeat, int(peak), times_ms[peak], clip_index * clips.shape[1] + peak))
+                    frame = frame_start + clip_index * clips.shape[1] + peak
+                    rows.append((stim_electrode, repeat, int(peak), times_ms[peak], frame))
         events = pd.DataFrame(rows, columns=["stim_electrode", "trial", "sample", "time_ms", "snippet_frame"])
         events = events.astype({"stim_electrode": "Int64", "trial": int, "sample": int, "snippet_frame": int, "time_ms": float})
-        events["unit_id"] = pd.Series(pd.NA, index=events.index, dtype="Int64")
-        if len(events) >= MIN_SNIPPETS:
-            labels = run_waveclus(
-                np.asarray(waveforms, dtype=np.float32) * UV_PER_COUNT,
-                events["snippet_frame"].to_numpy(), fs, radius, self.waveclus_path, self.waveclus_kwargs,
-                docker_image=self.docker_image,
-            )
-            events["unit_id"] = events["snippet_frame"].map(labels).astype("Int64")
-        events.attrs.update(
-            sorter="waveclus_snippets", waveclus_kwargs=self.waveclus_kwargs.copy(),
-            artifact_removal=mode or "none", polarity=self.polarity,
-            threshold_multiplier=self.threshold_multiplier, event_window_ms=self.event_window_ms,
-            baseline_noise_uv=float(noise[electrode]) * UV_PER_COUNT,
+        voltage = np.asarray(waveforms, dtype=np.float32).reshape(-1, 2 * radius + 1) * UV_PER_COUNT
+        return events, voltage
+
+    def _cluster_conditions(self, executor, conditions, noise):
+        run_id = uuid4().hex
+        results = {condition: {} for condition in conditions}
+        batches = zip(*conditions.values(), strict=True)
+        for electrode, (batch, labels) in enumerate(executor.map(self._cluster_channel, batches)):
+            for condition, (events, _) in zip(conditions, batch, strict=True):
+                sham = condition == "sham"
+                events["cfg"] = pd.array([None if sham else condition] * len(events), dtype="Int64")
+                events["unit_id"] = events["snippet_frame"].map(labels).astype("Int64")
+                events.attrs.update(
+                    sorter="waveclus_snippets", waveclus_kwargs=self.waveclus_kwargs.copy(),
+                    artifact_removal="none" if sham else self.artifact_removal or "none",
+                    polarity=self.polarity, threshold_multiplier=self.threshold_multiplier,
+                    event_window_ms=self.event_window_ms, baseline_noise_uv=float(noise[electrode]) * UV_PER_COUNT,
+                    group_by=self.group_by, sorting_conditions=tuple(conditions), unit_scope=f"{run_id}:{electrode}",
+                )
+                results[condition][electrode] = events
+        return results
+
+    def _cluster_channel(self, batch):
+        if sum(len(events) for events, _ in batch) < MIN_SNIPPETS:
+            return batch, {}
+        frames = np.concatenate([events["snippet_frame"].to_numpy() for events, _ in batch])
+        waveforms = np.concatenate([voltage for _, voltage in batch])
+        fs = self.recording.recording()["fs"]
+        radius = max(1, round(WAVEFORM_HALF_WIDTH_MS * fs / 1000))
+        labels = run_waveclus(
+            waveforms, frames, fs, radius, self.waveclus_path, self.waveclus_kwargs, docker_image=self.docker_image,
         )
-        return events
+        return batch, labels

@@ -39,7 +39,7 @@ def test_sorting_groups_cfg_by_listening_electrode_and_preserves_trial_keys(reco
         return {int(frame): 3 for frame in frames[:-1]}
 
     monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", cluster)
-    result = cle.Sorter(recording, subset=[0, "sham"], n_workers=2, min_clus=10).sort()
+    result = cle.Sorter(recording, subset=[0, "sham"], group_by="condition", n_workers=2, min_clus=10).sort()
     assert set(result) == {0, "sham"}
     assert sorted(calls) == [20, 20, 40, 40]
     assert set(result[0]) == set(range(64))
@@ -53,10 +53,69 @@ def test_sorting_groups_cfg_by_listening_electrode_and_preserves_trial_keys(reco
     assert events["unit_id"].dropna().eq(3).all()
     assert pd.isna(events.iloc[-1]["unit_id"])
     assert result["sham"][1]["stim_electrode"].isna().all()
+    assert result["sham"][0].attrs["unit_scope"] != events.attrs["unit_scope"]
     assert recording.sorting_results[0][0] is events
 
     cle.Sorter(recording, subset=[1], min_clus=10).sort()
     assert set(recording.sorting_results) == {0, 1, "sham"}
+
+
+def test_default_sort_pools_configs_and_sham_per_listening_electrode(recording, monkeypatch):
+    calls = []
+
+    def cluster(waveforms, frames, *args, **kwargs):
+        calls.append(len(frames))
+        assert len(np.unique(frames)) == len(frames)
+        assert np.all(np.diff(frames) > 0)
+        np.testing.assert_allclose(waveforms[:, 25], -15 * 0.195)
+        return {frame: 3 for frame in frames}
+
+    monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", cluster)
+    monkeypatch.setattr("cl1_explore.sorting.sorter.MIN_SNIPPETS", 50)
+    result = cle.Sorter(recording, n_workers=2).sort()
+
+    assert sorted(calls) == [80, 80]
+    assert [len(result[key][0]) for key in (0, 1, "sham")] == [40, 20, 20]
+    cfg0, cfg1, sham = (result[key][0] for key in (0, 1, "sham"))
+    assert cfg0["cfg"].eq(0).all() and cfg1["cfg"].eq(1).all() and sham["cfg"].isna().all()
+    assert all(table["unit_id"].eq(3).all() for table in (cfg0, cfg1, sham))
+    assert cfg0.attrs["unit_scope"] == cfg1.attrs["unit_scope"] == sham.attrs["unit_scope"]
+    assert cfg0.attrs["unit_scope"] != result[0][1].attrs["unit_scope"]
+    assert set(cfg0.attrs["sorting_conditions"]) == {0, 1, "sham"}
+    assert cfg0.attrs["group_by"] == "electrode"
+    with pytest.raises(ValueError, match="group_by"):
+        cle.Sorter(recording, group_by="trial")
+
+
+def test_pooled_corrected_sort_keeps_matching_sham_labels(recording, monkeypatch):
+    from matplotlib import pyplot as plt
+
+    # Reference data for stimulation stays raw-looking, while the mode exercises storage routing.
+    for key in ("51_0", "52_0", "51_1"):
+        stim, cfg = map(int, key.split("_"))
+        recording.corrected_arms.setdefault("median", {})[key] = recording.load_arm(
+            stim, cfg=cfg, microvolts=False
+        ).astype(np.float32)
+
+    monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", lambda waveforms, frames, *a, **kw: dict.fromkeys(frames, 7))
+    cle.Sorter(recording, subset=[0, 1, "sham"], artifact_removal="median").sort()
+    pooled = recording.corrected_sorting_results["median"]
+    assert pooled["sham"][0].attrs["artifact_removal"] == "none"
+    assert pooled[0][0].attrs["unit_scope"] == pooled["sham"][0].attrs["unit_scope"]
+    monkeypatch.setattr("cl1_explore.sorting.sorter.run_waveclus", lambda waveforms, frames, *a, **kw: dict.fromkeys(frames, 2))
+    cle.Sorter(recording, subset="sham").sort()
+    assert recording.sorting_results["sham"][0]["unit_id"].eq(2).all()
+    assert pooled["sham"][0]["unit_id"].eq(7).all()
+    figure = recording.plot_sorted_spikes(0, sham=True, artifact_removal="median")
+    try:
+        assert figure.axes[0].get_title() == "Ch 0 · Unit 7 · n=20"
+    finally:
+        plt.close(figure)
+    recording._store_corrected_arms(
+        "median", {"51_1": recording.corrected_arms["median"]["51_1"]}, {}, reset=False,
+    )
+    assert not recording.corrected_sorting_results["median"]
+    assert recording.sorting_results["sham"][0]["unit_id"].eq(2).all()
 
 
 def test_artifact_mode_allows_sham_but_requires_correction_before_sorting_stim(recording, monkeypatch):

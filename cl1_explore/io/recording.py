@@ -47,7 +47,7 @@ class CL1Recording:
         self.summary: pd.DataFrame | None = None
         self.sorting_results: dict[int | str, dict[int, pd.DataFrame]] = {}
         self.corrected_arms: dict[str, dict[str, np.ndarray]] = {}
-        self.corrected_sorting_results: dict[str, dict[int, dict[int, pd.DataFrame]]] = {}
+        self.corrected_sorting_results: dict[str, dict[int | str, dict[int, pd.DataFrame]]] = {}
         self.artifact_parameters: dict[str, dict] = {}
         self._index = json.loads(
             (self.data_root / "index.json").read_text(encoding="utf-8")
@@ -161,19 +161,18 @@ class CL1Recording:
         if mode and not sham:
             corrected = self._arm_for_mode(key, mode).copy()
             return corrected * UV_PER_COUNT if microvolts else corrected
-        if from_cache:
-            if key not in self._cache:
-                self._cache[key] = self._read_arm(key)
-            raw = self._cache[key]
-        else:
-            raw = self._read_arm(key)
+        raw = self._cache_arm(key) if from_cache else self._read_arm(key)
         return raw.astype(np.float32) * UV_PER_COUNT if microvolts else raw.copy()
 
     def cache_data(self) -> None:
         """Load all remaining arms, including sham, into memory as raw counts."""
         for key in self.recording()["arms"]:
-            if key not in self._cache:
-                self._cache[key] = self._read_arm(key)
+            self._cache_arm(key)
+
+    def _cache_arm(self, key: str) -> np.ndarray:
+        if key not in self._cache:
+            self._cache[key] = self._read_arm(key)
+        return self._cache[key]
 
     def _cached_or_read_arm(self, key: str) -> np.ndarray:
         """Read raw counts without retaining an additional arm in memory."""
@@ -188,14 +187,20 @@ class CL1Recording:
             raise ValueError(f"No {mode} correction for arm {key}. Run ArtifactRemover with mode={mode!r} first.") from exc
 
     def _store_corrected_arms(self, mode: str, arms: dict[str, np.ndarray], parameters: dict, *, reset: bool) -> None:
+        changed_cfgs = {int(key.split("_")[1]) for key in arms}
+        results = self.corrected_sorting_results.get(mode, {})
+        for condition, channels in list(results.items()):
+            events = next(iter(channels.values()), None)
+            fitted_conditions = (condition,) if events is None else events.attrs.get("sorting_conditions", (condition,))
+            if reset or changed_cfgs.intersection(fitted_conditions):
+                if condition == "sham" and self.sorting_results.get("sham") is channels:
+                    self.sorting_results.pop("sham")
+                results.pop(condition)
         if reset:
             self.corrected_arms.pop(mode, None)
             self.corrected_sorting_results.pop(mode, None)
         self.artifact_parameters[mode] = parameters
         self.corrected_arms.setdefault(mode, {}).update(arms)
-        results = self.corrected_sorting_results.get(mode, {})
-        for key in arms:
-            results.pop(int(key.split("_")[1]), None)
         if self.summary is not None:
             prefix = f"threshold_event_times_ms_corrected_{mode}_"
             self.summary = self.summary.drop(columns=[c for c in self.summary if c.startswith(prefix)])
@@ -279,25 +284,94 @@ class CL1Recording:
         mode = None if sham else normalize_mode(artifact_removal)
         trace = self._trial_counts(trial, listening_electrode, stim_electrode, cfg, sham, mode)
         trace = trace.astype(float) * UV_PER_COUNT
-        pre = self.recording()["pre"]
-        if self.summary is None:
-            channel = slice(listening_electrode, listening_electrode + 1)
-            _, noise = _baseline_statistics(self._load_baseline(channel))
-            noise_uv = noise[0] * UV_PER_COUNT
-        else:
-            channel_rows = self.summary["electrode"].eq(listening_electrode)
-            noise_uv = self.summary.loc[channel_rows, "baseline_noise_uv"].iloc[0]
-
         if ax is None:
             _, ax = plt.subplots(figsize=(10, 3), layout="constrained")
+        ax.plot(self.time_ms(), trace, linewidth=0.9)
+        self._format_trial_plot(
+            ax, trace[None, :], listening_electrode, sham, full_scale, show_threshold=True,
+        )
+        condition = "sham" if sham else f"stim {stim_electrode}, cfg {cfg}"
+        if mode:
+            condition += f" · {mode}"
+        ax.set_title(f"{self.recording_id} · {condition} · trial {trial} · listen {listening_electrode}")
+        ax.legend()
+        return ax
+
+    def plot_trials(
+        self,
+        listening_electrode: int,
+        *,
+        trials: list[int] | np.ndarray | None = None,
+        stim_electrode: int | None = None,
+        cfg: int = 0,
+        sham: bool = False,
+        full_scale: bool = False,
+        artifact_removal: str | None = None,
+        show_threshold: bool = False,
+        ax: Axes | None = None,
+    ) -> Axes:
+        """Overlay selected repeats and their sample-wise mean voltage in µV.
+
+        Use trials=None for all repeats in the arm. Blanked samples appear as
+        gaps and contribute to the mean only where a repeat has valid voltage.
+        """
+        from matplotlib import pyplot as plt
+        from matplotlib.collections import LineCollection
+
+        mode = None if sham else normalize_mode(artifact_removal)
+        counts = self._channel_counts(listening_electrode, stim_electrode, cfg, sham, mode)
+        if trials is not None:
+            indices = np.asarray(trials)
+            if indices.ndim != 1 or not indices.size or indices.dtype.kind not in "iu":
+                raise ValueError("trials must be a non-empty sequence of repeat indices")
+            if np.unique(indices).size != indices.size:
+                raise ValueError("trials must contain unique repeat indices")
+            self._validate_trial(int(indices.min()), len(counts))
+            self._validate_trial(int(indices.max()), len(counts))
+            counts = counts[indices]
+        if not len(counts):
+            raise ValueError("The selected arm has no repeats")
+
+        voltage = counts.astype(float) * UV_PER_COUNT
         times_ms = self.time_ms()
-        ax.plot(times_ms, trace, linewidth=0.9)
+        finite = np.isfinite(voltage)
+        n_valid = finite.sum(axis=0)
+        mean = np.divide(
+            voltage.sum(axis=0, where=finite), n_valid,
+            out=np.full(len(times_ms), np.nan), where=n_valid > 0,
+        )
+        if ax is None:
+            _, ax = plt.subplots(figsize=(10, 3), layout="constrained")
+        segments = np.stack((np.broadcast_to(times_ms, voltage.shape), voltage), axis=-1)
+        ax.add_collection(LineCollection(segments, colors="tab:blue", alpha=0.18, linewidths=0.6))
+        ax.plot(times_ms, mean, color="tab:blue", linewidth=1.7, label="Mean")
+        ax.autoscale_view()
+        self._format_trial_plot(ax, voltage, listening_electrode, sham, full_scale, show_threshold)
+        condition = "sham" if sham else f"stim {stim_electrode}, cfg {cfg}"
+        if mode:
+            condition += f" · {mode}"
+        ax.set_title(f"{self.recording_id} · {condition} · listen {listening_electrode} · n={len(voltage)}")
+        return ax
+
+    def _format_trial_plot(self, ax, traces, listening_electrode, sham, full_scale, show_threshold):
+        times_ms = self.time_ms()
         alignment = "Sham alignment" if sham else "Pulse"
         ax.axvline(0, color="0.45", linestyle=":", label=alignment)
         threshold_levels = []
-        if pre and noise_uv > 0:
-            baseline_uv = np.median(trace[:pre])
+        pre = self.recording()["pre"]
+        if show_threshold and pre:
+            if self.summary is None:
+                channel = slice(listening_electrode, listening_electrode + 1)
+                _, noise = _baseline_statistics(self._load_baseline(channel))
+                noise_uv = noise[0] * UV_PER_COUNT
+            else:
+                channel_rows = self.summary["electrode"].eq(listening_electrode)
+                noise_uv = self.summary.loc[channel_rows, "baseline_noise_uv"].iloc[0]
             threshold_uv = EVENT_THRESHOLD_SIGMAS * noise_uv
+        else:
+            threshold_uv = 0
+        if threshold_uv > 0:
+            baseline_uv = np.median(traces[:, :pre], axis=1).mean()
             threshold_levels = [baseline_uv - threshold_uv, baseline_uv + threshold_uv]
             ax.axhline(
                 threshold_levels[1], color="tab:orange", linestyle="--",
@@ -305,7 +379,7 @@ class CL1Recording:
             )
             ax.axhline(threshold_levels[0], color="tab:orange", linestyle="--")
         if not sham and not full_scale and ax.get_autoscaley_on():
-            samples = trace[(times_ms < 0) | (times_ms > EARLY_WINDOW_MS[1])]
+            samples = traces[:, (times_ms < 0) | (times_ms > EARLY_WINDOW_MS[1])]
             samples = samples[np.isfinite(samples)]
             if samples.size:
                 low, high = np.percentile(samples, [1, 99])
@@ -313,15 +387,7 @@ class CL1Recording:
                 high = max([high, *threshold_levels])
                 padding = max(0.1 * (high - low), 1.0)
                 ax.set_ylim(low - padding, high + padding)
-        condition = "sham" if sham else f"stim {stim_electrode}, cfg {cfg}"
-        if mode:
-            condition += f" · {mode}"
-        ax.set(
-            xlabel=f"Time from {alignment.lower()} (ms)", ylabel="Voltage (µV)",
-            title=f"{self.recording_id} · {condition} · trial {trial} · listen {listening_electrode}",
-        )
-        ax.legend()
-        return ax
+        ax.set(xlabel=f"Time from {alignment.lower()} (ms)", ylabel="Voltage (µV)")
 
     def plot_spikes(
         self,
@@ -449,6 +515,7 @@ class CL1Recording:
         With no listening electrode or trial specified, plot every unit across
         all repeats of the selected cfg or sham. Specify the stimulating electrode
         for a single stimulated trial because repeat numbers are arm-local.
+        With sham and an artifact mode, use that mode's pooled sham labels if present.
         """
         from matplotlib import pyplot as plt
         from matplotlib.collections import LineCollection
@@ -460,9 +527,11 @@ class CL1Recording:
         if not sham and trial is not None and stim_electrode is None:
             raise ValueError("Specify stim_electrode when plotting a single stimulated trial")
         condition = "sham" if sham else cfg
-        mode = None if sham else normalize_mode(artifact_removal)
+        mode = normalize_mode(artifact_removal)
+        if sham and "sham" not in self.corrected_sorting_results.get(mode, {}):
+            mode = None
         results = self.sorting_results if mode is None else self.corrected_sorting_results.get(mode, {})
-        if mode:
+        if mode and not sham:
             keys = [key for key in self.list_arms() if key.endswith(f"_{cfg}")]
             if stim_electrode is not None:
                 keys = [f"{stim_electrode}_{cfg}"]
@@ -555,8 +624,11 @@ class CL1Recording:
     ) -> np.ndarray:
         if not 0 <= listening_electrode < N_ELECTRODES:
             raise IndexError(f"listening_electrode must be between 0 and {N_ELECTRODES - 1}")
-        arm = self.load_arm(electrode=stim_electrode, cfg=cfg, sham=sham, microvolts=False,
-                            artifact_removal=artifact_removal)
+        if not sham and stim_electrode is None:
+            raise ValueError("Specify the stimulating electrode or set sham=True.")
+        mode = None if sham else normalize_mode(artifact_removal)
+        key = "sham" if sham else f"{stim_electrode:d}_{cfg:d}"
+        arm = self._cache_arm(key) if mode is None else self._arm_for_mode(key, mode)
         return arm[:, :, listening_electrode]
 
     @staticmethod

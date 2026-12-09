@@ -167,6 +167,7 @@ def test_cross_validation_injects_at_unoccupied_positions_and_saves_rows(pulses,
     first = rows.query("trial == 0 and electrode == 0").iloc[0]
     assert first["template_source"] == "sham"
     assert first["excluded_positions_ms"] == (2.4,)
+    assert first["control_crossing_positions_ms"] == (2.4,)
     assert first["attempted_positions_ms"] == (4.0,)
     assert first["detected_spikes_ms"] == ((4.0, 4.0),)
     assert first["synthetic_detection_rate"] == 1
@@ -181,6 +182,20 @@ def test_cross_validation_injects_at_unoccupied_positions_and_saves_rows(pulses,
         restored = cle.CL1Recording.load(pulses.save(pulses.data_root / "validation.pkl"))
         assert restored.summary.at[0, f"{prefix}_detected_spikes_ms"] == ((4.0, 4.0),)
         assert restored.summary.attrs["artifact_cross_validation"][prefix]["amplitude_uv"] == 10
+
+    prefix, injected = remover.cross_validate(
+        subset=[0], stim_electrodes=[51], listening_electrodes=[0, 1],
+        positions_ms=[2.4, 4], min_waveforms=3, amplitude_uv=10,
+        inject_at_control_crossings=True,
+    )
+    first = injected.query("trial == 0 and electrode == 0").iloc[0]
+    assert first["attempted_positions_ms"] == (2.4, 4.0)
+    assert first["control_crossing_positions_ms"] == (2.4,)
+    assert first["excluded_positions_ms"] == ()
+    assert first["detected_spikes_ms"] == ((2.4, 2.4), (4.0, 4.0))
+    assert first["control_crossing_rate"] == 0.5
+    assert injected.query("electrode == 1")["attempted_positions_ms"].map(len).eq(0).all()
+    assert pulses.summary.attrs["artifact_cross_validation"][prefix]["inject_at_control_crossings"]
 
 
 def test_template_fallback_excludes_the_held_out_trial(pulses, monkeypatch):
@@ -216,3 +231,39 @@ def test_polynomial_refits_raw_injected_traces_without_template_folds(pulses, mo
     np.testing.assert_allclose(calls[0][:, 150, 0] - calls[1][:, 150, 0], 30)
     assert rows["synthetic_detection_rate"].eq(1).all()
     assert pulses.summary.attrs["artifact_cross_validation"][prefix]["positions_ms"] == (4,)
+
+
+def test_plot_trials_overlays_selected_repeats_and_averages_available_samples(pulses):
+    from matplotlib import pyplot as plt
+
+    with pytest.raises(ValueError, match="Run ArtifactRemover"):
+        pulses.plot_trials(0, stim_electrode=51, artifact_removal="median")
+    with pytest.raises(IndexError, match="trial"):
+        pulses.plot_trials(0, stim_electrode=51, trials=[3])
+    with pytest.raises(ValueError, match="unique"):
+        pulses.plot_trials(0, stim_electrode=51, trials=[0, 0])
+
+    cle.ArtifactRemover(pulses, mode="median").apply(subset=[0])
+    corrected = pulses.corrected_arms["median"]["51_0"]
+    corrected[0, 80, 0] = np.nan
+    corrected[:, 81, 0] = np.nan
+    fig, (raw_ax, corrected_ax, sham_ax) = plt.subplots(1, 3)
+    try:
+        assert pulses.plot_trials(0, stim_electrode=51, full_scale=True, ax=raw_ax) is raw_ax
+        raw = pulses.load_arm(51)[:, :, 0]
+        assert len(raw_ax.collections[0].get_segments()) == 3
+        np.testing.assert_allclose(raw_ax.lines[0].get_ydata(), raw.mean(axis=0), atol=1e-5)
+        np.testing.assert_array_equal(raw_ax.lines[0].get_xdata(), pulses.time_ms())
+
+        pulses.plot_trials(0, stim_electrode=51, trials=[0, 2], artifact_removal="median", ax=corrected_ax)
+        assert len(corrected_ax.collections[0].get_segments()) == 2
+        mean = corrected_ax.lines[0].get_ydata()
+        assert mean[80] == pytest.approx(30 * UV_PER_COUNT)
+        assert np.isnan(mean[81])
+        assert mean[110] == pytest.approx(5 * UV_PER_COUNT)
+
+        pulses.plot_trials(0, sham=True, show_threshold=True, ax=sham_ax)
+        assert len(sham_ax.lines) == 4
+        assert sham_ax.lines[1].get_label() == "Sham alignment"
+    finally:
+        plt.close(fig)
