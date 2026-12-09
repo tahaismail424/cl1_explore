@@ -21,6 +21,7 @@ class CL1Recording:
     def __init__(self, recording_id: str, data_root: str | Path = DEFAULT_DATA_ROOT):
         self.recording_id = recording_id
         self.data_root = Path(data_root)
+        self._cache: dict[str, np.ndarray] = {}
         self._index = json.loads(
             (self.data_root / "index.json").read_text(encoding="utf-8")
         )
@@ -77,16 +78,32 @@ class CL1Recording:
         cfg: int = 0,
         sham: bool = False,
         microvolts: bool = True,
+        *,
+        from_cache: bool = True,
     ) -> np.ndarray:
-        """Load an arm in (repeat, sample, listening channel) order."""
+        """Load an arm, caching raw counts unless from_cache is False."""
         if not sham and electrode is None:
             raise ValueError("Specify the stimulating electrode or set sham=True.")
         key = "sham" if sham else f"{electrode:d}_{cfg:d}"
+        if from_cache:
+            if key not in self._cache:
+                self._cache[key] = self._read_arm(key)
+            raw = self._cache[key]
+        else:
+            raw = self._read_arm(key)
+        return raw.astype(np.float32) * UV_PER_COUNT if microvolts else raw.copy()
+
+    def cache_data(self) -> None:
+        """Load all remaining arms, including sham, into memory as raw counts."""
+        for key in self.recording()["arms"]:
+            if key not in self._cache:
+                self._cache[key] = self._read_arm(key)
+
+    def _read_arm(self, key: str) -> np.ndarray:
         entry = self.recording()
         arm = entry["arms"][key]
         raw = np.fromfile(self.data_root / arm["file"], dtype=RAW_DTYPE)
-        data = raw.reshape(arm["n"], entry["T"], N_ELECTRODES)
-        return data.astype(np.float32) * UV_PER_COUNT if microvolts else data
+        return raw.reshape(arm["n"], entry["T"], N_ELECTRODES)
 
     def time_ms(self) -> np.ndarray:
         """Return sample times relative to the pulse or sham alignment point."""

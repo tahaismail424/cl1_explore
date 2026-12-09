@@ -131,3 +131,54 @@ def test_find_config(recording_id, current_ua, phase_order, expected):
 def test_find_config_rejects_invalid_queries(recording_id, current_ua, phase_order, message):
     with pytest.raises(ValueError, match=message):
         cle.CL1Recording(recording_id).find_config(current_ua, phase_order)
+
+
+def test_load_arm_caches_lazily(example):
+    recording, counts, _ = example
+    recording.load_arm(51, cfg=2)
+    (recording.data_root / "e1/c51_g2.bin").unlink()
+    (recording.data_root / "e1/sham.bin").unlink()
+
+    raw = recording.load_arm(51, cfg=2, microvolts=False)
+    np.testing.assert_array_equal(raw, counts[:2])
+    raw[:] = 0
+    np.testing.assert_array_equal(
+        recording.load_arm(51, cfg=2, microvolts=False), counts[:2]
+    )
+    with pytest.raises(FileNotFoundError):
+        recording.load_arm(sham=True)
+
+
+def test_cache_data_loads_all_arms(example):
+    recording, counts, _ = example
+    recording.cache_data()
+    (recording.data_root / "e1/c51_g2.bin").unlink()
+    (recording.data_root / "e1/sham.bin").unlink()
+    recording.cache_data()
+
+    np.testing.assert_array_equal(
+        recording.load_arm(51, cfg=2, microvolts=False), counts[:2]
+    )
+    np.testing.assert_array_equal(
+        recording.load_arm(sham=True, microvolts=False), counts[2:]
+    )
+
+
+def test_disk_bypass_leaves_existing_cache_intact(example):
+    recording, counts, _ = example
+    original = recording.load_arm(51, cfg=2)
+    updated = counts[:2] + 1
+    updated.tofile(recording.data_root / "e1/c51_g2.bin")
+
+    np.testing.assert_array_equal(
+        recording.load_arm(51, cfg=2, microvolts=False, from_cache=False), updated
+    )
+    np.testing.assert_array_equal(recording.load_arm(51, cfg=2), original)
+
+
+def test_disk_bypass_does_not_populate_cache(example):
+    recording, _, _ = example
+    recording.load_arm(sham=True, from_cache=False)
+    (recording.data_root / "e1/sham.bin").unlink()
+    with pytest.raises(FileNotFoundError):
+        recording.load_arm(sham=True)
