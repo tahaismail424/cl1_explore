@@ -1,0 +1,93 @@
+import json
+
+import numpy as np
+import pytest
+
+import cl1_explore as cle
+
+
+@pytest.fixture
+def example(tmp_path):
+    directory = tmp_path / "e1"
+    directory.mkdir()
+    counts = np.arange(-384, 384, dtype="<i2").reshape(3, 4, 64)
+    counts[:2].tofile(directory / "c51_g2.bin")
+    counts[2:].tofile(directory / "sham.bin")
+    entry = {
+        "id": "e1",
+        "T": 4,
+        "pre": 1,
+        "fs": 25000,
+        "arms": {
+            "51_2": {"file": "e1/c51_g2.bin", "n": 2},
+            "sham": {"file": "e1/sham.bin", "n": 1},
+        },
+    }
+    index = {
+        "recordings": [
+            entry,
+            {"id": "cf", "arms": {"sham": {"file": "cf/missing.bin", "n": 1}}},
+        ]
+    }
+    (tmp_path / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    return cle.CL1Recording("e1", tmp_path), counts, index
+
+
+def test_metadata_is_scoped_to_selected_recording(example):
+    recording, _, index = example
+    assert recording.index() == index
+    assert recording.recording() == index["recordings"][0]
+    assert recording.list_arms() == {"51_2": 2, "sham": 1}
+
+
+def test_unknown_recording(example):
+    recording, _, _ = example
+    with pytest.raises(KeyError, match="hv1"):
+        cle.CL1Recording("hv1", recording.data_root)
+
+
+def test_load_arm_counts_and_voltage(example):
+    recording, counts, _ = example
+    raw = recording.load_arm(51, cfg=2, microvolts=False)
+    voltage = recording.load_arm(51, cfg=2)
+    assert raw.dtype == np.dtype("<i2")
+    assert voltage.dtype == np.float32
+    np.testing.assert_array_equal(raw, counts[:2])
+    np.testing.assert_allclose(voltage, counts[:2] * 0.195)
+
+
+def test_load_sham(example):
+    recording, counts, _ = example
+    np.testing.assert_array_equal(
+        recording.load_arm(sham=True, microvolts=False), counts[2:]
+    )
+
+
+def test_invalid_arm_selection(example):
+    recording, _, _ = example
+    with pytest.raises(ValueError, match="stimulating electrode"):
+        recording.load_arm()
+    with pytest.raises(KeyError, match="51_0"):
+        recording.load_arm(51)
+
+
+def test_time_ms(example):
+    recording, _, _ = example
+    np.testing.assert_allclose(recording.time_ms(), [-0.04, 0, 0.04, 0.08])
+
+
+def test_verify_ignores_other_recordings(example, capsys):
+    recording, _, _ = example
+    assert recording.verify()
+    assert "2 files checked, 0 problems" in capsys.readouterr().out
+
+
+def test_verify_reports_missing_and_wrong_size_files(example, capsys):
+    recording, _, _ = example
+    (recording.data_root / "e1/c51_g2.bin").unlink()
+    (recording.data_root / "e1/sham.bin").write_bytes(b"\x00\x00")
+    assert not recording.verify()
+    output = capsys.readouterr().out
+    assert "MISSING" in output
+    assert "WRONG SIZE" in output
+    assert "2 files checked, 2 problems" in output
