@@ -51,3 +51,60 @@ time_ms = recording.time_ms()
 
 Use `microvolts=False` to read raw integer counts. Run the unit tests with
 `python -m pytest` in the project environment.
+
+## Wave_clus sorting
+
+Initialize both source checkouts with `git submodule update --init` and install the pinned Python dependencies with `uv sync`. On Apple Silicon, the bundled Wave_clus uses a native build of Domany and colleagues’ SPC. The first sorting run compiles it to `build/waveclus/cluster_maca64` with Apple’s Command Line Tools. The sorter finds MATLAB on `PATH` or in `/Applications` and runs it locally.
+
+On Linux x86-64, the bundled Wave_clus can use its upstream SPC executable with `matlab` on `PATH`. The optional `docker_image=True` runs the compiled sorter in the pinned SpikeInterface image with MATLAB Runtime.
+
+```python
+import cl1_explore as cle
+
+recording = cle.CL1Recording("e1")
+cle.Sorter(recording, subset=["sham"], n_workers=2).sort()
+events = recording.sorting_results["sham"][34]
+recording.save("e1-sorting.snapshot")
+restored = cle.CL1Recording.load("e1-sorting.snapshot")
+```
+
+Pass `subset=[0, "sham"]` for cfg 0 and sham, or leave it unspecified for every available condition. Sorting pools repeats and stimulation electrodes within each cfg for one listening electrode. Each row retains the stimulating electrode, stored trial, peak sample, and time in that clip. Unit IDs are local to each result table. A missing unit ID means the candidate was left unassigned or there were too few snippets for Wave_clus. Adjustable detection settings include `threshold_multiplier`, `polarity`, and `event_window_ms`. Additional keywords such as `min_clus` go to the SpikeInterface wrapper.
+
+## Artifact removal
+
+```python
+rec = cle.CL1Recording("e1")
+remover = cle.ArtifactRemover(rec, mode="median", n_jobs=4)
+remover.apply(subset=[0])
+clean = rec.load_arm(59, cfg=0, artifact_removal="median")
+rec.plot_trial(0, 34, stim_electrode=59, cfg=0, artifact_removal="median")
+rec.plot_spikes(None, 34, stim_electrode=59, cfg=0, artifact_removal="median")
+
+cle.Sorter(rec, subset=[0], artifact_removal=remover, n_workers=3).sort()
+rec.plot_sorted_spikes(34, cfg=0, artifact_removal="median")
+events = rec.corrected_sorting_results["median"][0][34]
+```
+
+- `median` subtracts the baseline-centered median template from each stimulated arm. `weak_pulse` subtracts a scaled median template from the paired weak arm, using the export’s current ratio. Only configured strong arms get corrected.
+- `four_pulse` fits sample-wise voltage against signed current using the four condition means for each stimulating and listening electrode pair. Each eligible electrode needs two matched amplitudes with both polarities.
+- `polynomial` calls SpikeLab per trial at the recorded pulse time. Options include `artifact_window_ms` and `poly_order`. Blanked samples are stored as `NaN`, and Wave_clus receives only snippets with all samples available.
+
+Sham always uses raw voltage. All methods preserve the pre-pulse samples. Template methods subtract from pulse onset through the end of the clip. `subset` is optional and limits the configurations held in memory. Use `overwrite=True` to refit a saved correction. Snapshots include corrected arrays and separate corrected sorting results. Pass a mode string to `Sorter` to use corrections you already computed, or pass the `ArtifactRemover` instance to fill missing arms for the selected configurations.
+
+### Synthetic spike recovery
+
+```python
+remover = cle.ArtifactRemover(rec, mode="median", n_jobs=4)
+waveform_uv = remover.synthetic_waveform(59, cfg=2, listening_electrode=34)
+prefix, results = remover.cross_validate(
+    subset=[2], stim_electrodes=[59], listening_electrodes=[34],
+    multiplier=4, amplitude_uv=30,
+)
+rec.save("e1-validation.pkl")
+```
+
+Templates are 4×-noise median waveforms from sham by default, with a fallback to SpikeLab-corrected snippets beyond the first 5 ms in the same arm. A fallback template excludes the held-out repeat. Detection noise is calibrated from sham so it stays fixed across held-out trials and methods. `amplitude_uv` fixes the absolute peak magnitude for comparisons. Omit it to use the measured template amplitude.
+
+Each held-out clip is tested independently at 1, 2, 3, 4, and 5 ms by default. A position is skipped when the corrected control contains a peak within ±0.2 ms of it. The three template methods subtract an in-fold fit and SpikeLab refits each injected trial. Results include the control peaks, occupied positions, attempted positions, matched detections, and detection rate. Control crossings may include native spikes. Treat them as background crossings when estimating false alarms. Missing templates or zero attempts give a missing recovery rate. Settings and the result columns are preserved in `rec.summary` when saving a snapshot.
+
+Snapshots use gzip by default. You can choose `compression="bz2"`, `"xz"`, or `"none"`. Use `include_cache=True` to save raw arms already loaded in memory, and `CL1Recording.load(path, data_root=...)` if you move the export. Load snapshots you trust because they use Python pickle.

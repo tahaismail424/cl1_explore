@@ -1,0 +1,6 @@
+[submodule "vendor/wave_clus"]
+	path = vendor/wave_clus
+	url = https://github.com/csn-le/wave_clus.git
+[submodule "vendor/spc"]
+	path = vendor/spc
+	url = https://github.com/eytandomany/SPC.git
