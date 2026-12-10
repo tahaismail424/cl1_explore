@@ -133,3 +133,16 @@ def test_flat_channel_has_no_detection_exposure(record):
     rates = cle.SortingAnalysis(record, artifact_removal="median").psth([1])
     assert rates.eligible.sum() == 0
     assert rates.probability.isna().all()
+
+
+def test_blanking_drops_only_detections_inside_the_window(record):
+    # Stim arm 1 has unit-1 spikes at 2 and 3 ms in every trial; blanking [3, 4.2) keeps only the 2 ms ones.
+    saved = len(record.corrected_sorting_results["median"][0][0])
+    full = cle.SortingAnalysis(record, artifact_removal="median").psth([0], edges=(1, 2, 3, 4, 5))
+    blanked = cle.SortingAnalysis(record, artifact_removal="median",
+                                  blank_ms=cle.sorting.ARTIFACT_BLANK_MS).psth([0], edges=(1, 2, 3, 4, 5))
+    stim = lambda t: t[t.stim_electrode.eq(1)].set_index("start_ms").hits
+    assert stim(full)[3.0] == 20 and stim(blanked)[3.0] == 0
+    assert stim(full)[2.0] == stim(blanked)[2.0] == 20
+    # The saved tables themselves are untouched.
+    assert len(record.corrected_sorting_results["median"][0][0]) == saved

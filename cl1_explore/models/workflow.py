@@ -9,6 +9,7 @@ import xarray as xr
 from matplotlib import pyplot as plt
 
 from ..io import CL1Recording
+from ..sorting import ARTIFACT_BLANK_MS
 from .data import aggregate_counts, build_response_trials
 from .fit import (DOSE_PARAMETERIZATION, POLARITY_PARAMETERIZATION, fit_dose_response, fit_polarity,
                   _design)
@@ -28,9 +29,10 @@ def prepare(data_root, output):
             missing.append(block)
             continue
         stat = checkpoint.stat()
-        source = dict(path=str(checkpoint.resolve()), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+        source = dict(path=str(checkpoint.resolve()), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
+                      blank_ms=list(ARTIFACT_BLANK_MS))
         rec = None
-        for start, stop in ((5,20),(1,5)):
+        for start, stop in ((5,20),(1,5),(20,59)):
             stem = f"{block}-{start}-{stop}ms"
             trials_path = output/f"{stem}-trials.pkl.gz"
             counts_path = output/f"{stem}-counts.csv.gz"
@@ -206,7 +208,8 @@ def main():
         jobs.insert(0,("dose-all-5-20ms",BLOCKS,5,20,fit_dose_response))
         if args.sensitivity:
             jobs.extend([("dose-no-cf-5-20ms",("e1","hv1","hv2"),5,20,fit_dose_response),
-                         ("dose-all-1-5ms",BLOCKS,1,5,fit_dose_response)])
+                         ("dose-all-1-5ms",BLOCKS,1,5,fit_dose_response),
+                         ("dose-all-20-59ms",BLOCKS,20,59,fit_dose_response)])
     pending = [job for job in jobs if _needs_fit(out, *job)]
     if pending:
         from concurrent.futures import ProcessPoolExecutor
@@ -223,7 +226,7 @@ def main():
         pair = ["stim_electrode", "listen_electrode"]
         primary = pd.read_csv(out/"dose-all-5-20ms-discoveries.csv").set_index(pair)
         changes = []
-        for name in ("dose-no-cf-5-20ms", "dose-all-1-5ms"):
+        for name in ("dose-no-cf-5-20ms", "dose-all-1-5ms", "dose-all-20-59ms"):
             alt = pd.read_csv(out/f"{name}-discoveries.csv").set_index(pair)
             check = primary[["slope_median", "discovered", "diagnostics_passed"]].join(
                 alt[["slope_median", "discovered", "diagnostics_passed"]], lsuffix="_primary",

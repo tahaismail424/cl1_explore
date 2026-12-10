@@ -13,6 +13,20 @@ from .waveclus import MIN_SNIPPETS
 WINDOWS = (1, 5, 10, 20, 40, 60)
 ARM = ["stim_electrode", "cfg", "electrode"]
 WINDOW = ["start_ms", "stop_ms"]
+# A stimulus-locked hardware event at ~3.9 ms (rising from ~3 ms, gone by ~4.15 ms) is present in every
+# stimulated trial of every block, on every electrode, after any correction, and never in sham.
+# Spike-time analyses drop detections in this left-closed, right-open window, in sham and stimulated alike.
+ARTIFACT_BLANK_MS = (3.0, 4.2)
+
+
+def blank_events(frame, blank_ms):
+    """Drop detections inside [start, stop) ms, keeping the table's attrs."""
+    if blank_ms is None:
+        return frame
+    start, stop = blank_ms
+    kept = frame.loc[~frame.time_ms.between(start, stop, inclusive="left").to_numpy()]
+    kept.attrs = {**frame.attrs, "blank_ms": tuple(blank_ms)}
+    return kept
 
 
 @lru_cache(maxsize=32768)
@@ -24,10 +38,13 @@ def _enrichment(hits, total, sham_hits, sham_total):
 class SortingAnalysis:
     """Analyze one saved electrode-pooled sort, including its matched sham."""
 
-    def __init__(self, recording, *, artifact_removal):
+    def __init__(self, recording, *, artifact_removal, blank_ms=None):
+        """blank_ms drops detections in [start, stop) ms everywhere, e.g. ARTIFACT_BLANK_MS."""
         self.recording = recording
         self.mode = artifact_removal
-        self.tables = recording.corrected_sorting_results.get(artifact_removal, {})
+        self.blank_ms = None if blank_ms is None else tuple(map(float, blank_ms))
+        self.tables = {cfg: {ch: blank_events(frame, self.blank_ms) for ch, frame in channels.items()}
+                       for cfg, channels in recording.corrected_sorting_results.get(artifact_removal, {}).items()}
         if not self.tables.get("sham"):
             raise ValueError(f"Missing pooled sham and stimulated sorting results for {artifact_removal}")
         self.channels = sorted(self.tables["sham"])

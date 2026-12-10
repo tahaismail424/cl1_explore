@@ -4,14 +4,14 @@ import re
 import numpy as np
 import pandas as pd
 
-from ..sorting import SortingAnalysis
+from ..sorting import ARTIFACT_BLANK_MS, SortingAnalysis
 
 GROUP = ["recording", "stim_electrode", "listen_electrode", "cfg", "current_ua",
          "phase_order", "is_sham", "method", "start_ms", "stop_ms"]
 
 
-def build_response_trials(recording, *, artifact_removal="eraasr", window_ms=(5, 20)):
-    analysis = SortingAnalysis(recording, artifact_removal=artifact_removal)
+def build_response_trials(recording, *, artifact_removal="eraasr", window_ms=(5, 20), blank_ms=ARTIFACT_BLANK_MS):
+    analysis = SortingAnalysis(recording, artifact_removal=artifact_removal, blank_ms=blank_ms)
     start, stop = window_ms
     frames = []
     for stim, cfg, n in [(None, None, analysis.sham_n), *analysis.arms]:
