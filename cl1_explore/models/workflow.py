@@ -10,10 +10,12 @@ from matplotlib import pyplot as plt
 
 from ..io import CL1Recording
 from .data import aggregate_counts, build_response_trials
-from .fit import fit_dose_response, fit_polarity, _design
+from .fit import (DOSE_PARAMETERIZATION, POLARITY_PARAMETERIZATION, fit_dose_response, fit_polarity,
+                  _design)
 from .reports import DoseReport, trials_for_change
 
 BLOCKS = ("e1", "cf", "hv1", "hv2")
+THRESHOLD_LEVEL = .2  # report the current at which the evoked probability reaches 20%
 
 
 def prepare(data_root, output):
@@ -53,6 +55,38 @@ def prepare(data_root, output):
             marker.write_text(json.dumps(source))
         del rec
     return missing
+
+
+PARAMETERIZATION = {"fit_dose_response": DOSE_PARAMETERIZATION, "fit_polarity": POLARITY_PARAMETERIZATION}
+
+
+def _counts(out, blocks, start, stop):
+    return pd.concat([pd.read_csv(out/f"{b}-{start}-{stop}ms-counts.csv.gz") for b in blocks],
+                     ignore_index=True)
+
+
+def _signature(counts):
+    import hashlib
+    return hashlib.sha256(counts.to_csv(index=False).encode()).hexdigest()
+
+
+def _needs_fit(out, name, blocks, start, stop, fn):
+    """Reuse saved draws only for the same counts and model version."""
+    path = out/f"{name}.nc"
+    if not path.exists():
+        return True
+    with xr.open_datatree(path,engine="h5netcdf") as fit:
+        return (fit.attrs.get("counts_sha256") != _signature(_counts(out, blocks, start, stop))
+                or fit.attrs.get("parameterization") != PARAMETERIZATION[fn.__name__])
+
+
+def _fit_job(out, name, blocks, start, stop, fn, settings):
+    fit = fn(_counts(out, blocks, start, stop), **settings)
+    path = out/f"{name}.nc"
+    tmp = path.with_suffix(".tmp")
+    fit.to_netcdf(tmp,engine="h5netcdf")
+    tmp.replace(path)
+    return name
 
 
 def diagnostics(fit):
@@ -122,8 +156,12 @@ def report_fit(fit, counts, output, name):
         fig.savefig(output/f"{name}-phase.png",dpi=150)
         plt.close(fig)
         return
-    thresholds = report.thresholds()
+    thresholds = report.thresholds(level=THRESHOLD_LEVEL)
+    found = report.dose_discoveries()
+    save(found,"discoveries")
+    thresholds = thresholds.merge(found[["stim_electrode","listen_electrode","discovered"]],how="left")
     all_pairs = counts.loc[~counts.is_sham,["stim_electrode","listen_electrode"]].drop_duplicates()
+    all_pairs = all_pairs[all_pairs.stim_electrode.ne(all_pairs.listen_electrode)]
     save(all_pairs.merge(thresholds,how="left"),"thresholds")
     fig,ax = plt.subplots(layout="constrained")
     t = thresholds.sort_values("median_ua")
@@ -133,11 +171,11 @@ def report_fit(fit, counts, output, name):
     for censored,marker,edge in [(-np.inf,"v",.5),(np.inf,"^",9)]:
         mask = t.median_ua.eq(censored)
         ax.scatter(x[mask],np.full(mask.sum(),edge),marker=marker,s=4)
-    ax.set(xlabel="Electrode pairs ordered by posterior median",ylabel="50% threshold (µA, e1 reference)")
+    ax.set(xlabel="Electrode pairs ordered by posterior median",ylabel=f"{THRESHOLD_LEVEL:.0%} evoked threshold (µA, e1 reference)")
     fig.savefig(output/f"{name}-thresholds.png",dpi=150)
     plt.close(fig)
     if "hv2" in report.blocks:
-        save(report.sham_discoveries(counts),"discoveries")
+        save(report.sham_discoveries(counts),"sham-discoveries")
     if (51,29) in report._pair_set and "hv2" in report.blocks:
         save(pd.DataFrame([report.trial_plan(51,29,8,"hv2",change=c) for c in [.20,-.20]])
              .assign(stim_electrode=51,listen_electrode=29,current_ua=8,block="hv2"),"trial-plan")
@@ -149,6 +187,9 @@ def main():
     parser.add_argument("--output",type=Path)
     parser.add_argument("--prepare-only",action="store_true")
     parser.add_argument("--sensitivity",action="store_true")
+    parser.add_argument("--jobs",type=int,default=3,help="fits sampled in parallel processes")
+    parser.add_argument("--draws",type=int,default=1000)
+    parser.add_argument("--tune",type=int,default=1000)
     args = parser.parse_args()
     out = args.output or args.data_root/"processed"/"part3"
     out.mkdir(exist_ok=True,parents=True)
@@ -166,31 +207,26 @@ def main():
         if args.sensitivity:
             jobs.extend([("dose-no-cf-5-20ms",("e1","hv1","hv2"),5,20,fit_dose_response),
                          ("dose-all-1-5ms",BLOCKS,1,5,fit_dose_response)])
+    pending = [job for job in jobs if _needs_fit(out, *job)]
+    if pending:
+        from concurrent.futures import ProcessPoolExecutor
+        print("Fitting " + ", ".join(name for name, *_ in pending), flush=True)
+        with ProcessPoolExecutor(max_workers=max(1, min(args.jobs, len(pending)))) as pool:
+            settings = [dict(draws=args.draws, tune=args.tune)]*len(pending)
+            for name in pool.map(_fit_job, [out]*len(pending), *zip(*pending), settings):
+                print(f"Saved {name}", flush=True)
     for name,blocks,start,stop,fn in jobs:
-        counts = pd.concat([pd.read_csv(out/f"{b}-{start}-{stop}ms-counts.csv.gz") for b in blocks],
-                           ignore_index=True)
-        path = out/f"{name}.nc"
-        import hashlib
-        signature = hashlib.sha256(counts.to_csv(index=False).encode()).hexdigest()
-        fit = xr.open_datatree(path,engine="h5netcdf") if path.exists() else None
-        if (fit is None or fit.attrs.get("counts_sha256") != signature
-                or fit.attrs.get("parameterization") != "centered_listeners_v2"):
-            if fit is not None:
-                fit.close()
-            fit = fn(counts)
-            tmp = path.with_suffix(".tmp")
-            fit.to_netcdf(tmp,engine="h5netcdf")
-            tmp.replace(path)
-        report_fit(fit,counts,out,name)
-        fit.close()
+        counts = _counts(out, blocks, start, stop)
+        with xr.open_datatree(out/f"{name}.nc",engine="h5netcdf") as fit:
+            report_fit(fit,counts,out,name)
     if args.sensitivity and not missing:
         pair = ["stim_electrode", "listen_electrode"]
         primary = pd.read_csv(out/"dose-all-5-20ms-discoveries.csv").set_index(pair)
         changes = []
         for name in ("dose-no-cf-5-20ms", "dose-all-1-5ms"):
             alt = pd.read_csv(out/f"{name}-discoveries.csv").set_index(pair)
-            check = primary[["excess_median", "discovered", "diagnostics_passed"]].join(
-                alt[["excess_median", "discovered", "diagnostics_passed"]], lsuffix="_primary",
+            check = primary[["slope_median", "discovered", "diagnostics_passed"]].join(
+                alt[["slope_median", "discovered", "diagnostics_passed"]], lsuffix="_primary",
                 rsuffix="_sensitivity", how="outer")
             check["sensitivity"] = name
             changes.append(check)

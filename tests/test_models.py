@@ -65,14 +65,21 @@ def test_synthetic_model_recovery_and_saved_reports(tmp_path):
     counts = pd.DataFrame(rows,columns=["recording","stim_electrode","listen_electrode","current_ua",
                                         "phase_order","is_sham","hits","usable_trials"])
     counts = counts.assign(start_ms=5,stop_ms=20,method="eraasr")
-    settings = dict(draws=60,tune=80,chains=2,cores=1,seed=42)
+    settings = dict(draws=60,tune=80,chains=2,cores=1,seed=42,sampler="pymc")
     fit = fit_dose_response(counts,**settings)
     path = tmp_path/"dose.nc"
     fit.to_netcdf(path,engine="h5netcdf")
     with xr.open_datatree(path,engine="h5netcdf") as restored:
         report = DoseReport(restored)
         assert np.median(report.p.slope)>0
+        assert report.p.z_slope.sizes["pair"]==4 and "logit_baseline" in report.p
+        b = report.baseline("hv2",3)
+        assert np.all((b > 0) & (b < 1)) and np.median(b) < .2
+        p = report.predict(1,3,8,"hv2")
+        assert np.all(p >= b)  # the evoked part only adds to the spontaneous baseline
         assert len(report.thresholds())==4
+        found = report.dose_discoveries()
+        assert len(found)==4 and found.discovered.all() and (found.slope_median>0).all()
         assert report.sham_discoveries(counts).discovered.all()
         assert set(calibration(report,counts).recording)=={"e1","hv2"}
         assert "passed" in diagnostics(restored)
